@@ -68,8 +68,10 @@ def fixed_width(document: str, text: str, size: int, overlap: int) -> list[Chunk
     chunks = []
     for start in range(0, len(text), size - overlap):
         end = min(start + size, len(text))
-        _, path = headings[bisect_right(offsets, start) - 1]
-        chunks.append(Chunk(document, path, start, end, text[start:end]))
+        piece = text[start:end]
+        if piece.strip():
+            _, path = headings[bisect_right(offsets, start) - 1]
+            chunks.append(Chunk(document, path, start, end, piece))
         if end == len(text):
             break
     return chunks

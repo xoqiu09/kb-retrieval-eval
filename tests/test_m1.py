@@ -170,6 +170,101 @@ class CommandTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "标准原句：Q34"):
                         load_data()
 
+    def test_eval_rejects_gold_sentence_found_only_in_html_comments(self):
+        data = self.directory / "commented-gold"
+        shutil.copytree(ROOT / "data", data)
+        doc = data / "kb" / "account.md"
+        original = doc.read_bytes().decode("utf-8")
+        gold = "云端日志仅保留七天。"
+        comment = f"<!-- 旧版条款。{gold} -->"
+        output = self.directory / "commented-gold.json"
+
+        with (
+            patch("kbeval.__main__.DATA", data),
+            patch("sys.argv", ["kbeval", "eval", "--expand", "--out", str(output)]),
+            patch("sys.stdout", new_callable=StringIO),
+        ):
+            for hidden in (
+                comment,
+                f"<!--\n旧版条款。\n{gold}\n-->",
+                f"<!-- ` --><!-- `旧版条款。{gold} -->",
+                f"写法是。\\\\{comment}",
+                f"示例中的反引号 ` 未闭合。\n<!-- `旧版条款。{gold} -->",
+                f"### 未闭合的 ` 标记\n说明<!-- `旧版条款。{gold} -->",
+                f"示例中的反引号 ` 未闭合。\n- 说明<!-- `旧版条款。{gold} -->",
+                f"正文仍在同一段。\n    {comment}",
+            ):
+                with self.subTest(comment=hidden):
+                    output.unlink(missing_ok=True)
+                    doc.write_bytes(original.replace(gold, hidden, 1).encode("utf-8"))
+                    with (
+                        patch("kbeval.__main__.build_report", wraps=build_report) as score,
+                        patch("sys.stderr", new_callable=StringIO) as stderr,
+                    ):
+                        with self.assertRaises(SystemExit) as caught:
+                            main()
+                    self.assertEqual(caught.exception.code, 2)
+                    self.assertIn("语料中找不到标准原句：Q34", stderr.getvalue())
+                    score.assert_not_called()
+                    self.assertFalse(output.exists())
+
+            for before_gold in (
+                "", "写法是 \\<!--。", "    <!-- 是示例。\n\n", "\t<!-- 是示例。\n\n",
+                "写法是 `标记\n示例 <!--`。",
+            ):
+                with self.subTest(before_gold=before_gold):
+                    source = original.replace(gold, before_gold + gold, 1)
+                    doc.write_bytes(source.encode("utf-8"))
+                    main()
+
+                    report = json.loads(output.read_bytes())
+                    row = report["configs"]["fixed-200-50/bm25/3/expanded"]["results"]["Q34"]
+                    self.assertEqual(row["rank"], 1)
+                    start = source.index(gold)
+                    self.assertEqual(_sentence_spans({"account.md": source}).get(gold), {
+                        "account.md": [(start, start + len(gold))],
+                    })
+
+        visible = f"{comment}\n\n{original}"
+        start = visible.rindex(gold)
+        self.assertEqual(_sentence_spans({"account.md": visible})[gold]["account.md"], [
+            (start, start + len(gold)),
+        ])
+        literal = "用代码开始注释。"
+        for source in (
+            f"`<!--` 是标记。{literal}",
+            f"```text\n<!-- 是标记。\n{literal}\n```",
+        ):
+            start = source.index(literal)
+            self.assertEqual(_sentence_spans({"example.md": source})[literal]["example.md"], [
+                (start, start + len(literal)),
+            ])
+
+    def test_eval_ignores_whitespace_only_fixed_chunks(self):
+        data = self.directory / "blank-document"
+        shutil.copytree(ROOT / "data", data)
+        output = self.directory / "blank-document.json"
+        chunking = "fixed-200-0"
+        config = f"{chunking}/bigram/5"
+
+        with (
+            patch("kbeval.__main__.DATA", data),
+            patch("sys.argv", ["kbeval", "eval", "--expand", "--out", str(output)]),
+            patch("sys.stdout", new_callable=StringIO),
+        ):
+            main()
+            before = json.loads(output.read_bytes())
+            (data / "kb" / "00-draft.md").write_bytes(b"\n")
+            main()
+            after = json.loads(output.read_bytes())
+
+        before_row = before["held_out"]["configs"][config]
+        after_row = after["held_out"]["configs"][config]
+        self.assertEqual(before_row["results"]["H02"]["rank"], 5)
+        self.assertEqual(after_row["results"]["H02"]["rank"], 5)
+        self.assertEqual(after_row["recall"], before_row["recall"])
+        self.assertEqual(after["chunks"][chunking], before["chunks"][chunking])
+
     def test_load_data_checks_the_full_sentence_across_a_soft_line_break(self):
         data = self.directory / "wrapped-gold"
         shutil.copytree(ROOT / "data", data)
@@ -592,6 +687,26 @@ class CommandTests(unittest.TestCase):
         right.write_text(json.dumps(report), encoding="utf-8")
         self.assertIn("变好 0，变坏 1，不变 719。", cli("compare", str(self.baseline), str(right)))
 
+    def test_compare_rejects_gold_order_that_conflicts_with_recorded_rank(self):
+        config, qid = "heading/bm25/3", "Q03"
+        report = json.loads(self.baseline.read_bytes())
+        row = report["configs"][config]["results"][qid]
+        first, third = row["top"][0], row["top"][2]
+        self.assertEqual(row["rank"], 3)
+        self.assertIn(third["chunk"], row["gold_chunks"])
+        self.assertNotIn(first["chunk"], row["gold_chunks"])
+        first["chunk"], third["chunk"] = third["chunk"], first["chunk"]
+
+        right = self.directory / "conflicting-gold-rank.json"
+        right.write_text(json.dumps(report), encoding="utf-8")
+        result = subprocess.run(
+            [sys.executable, "-m", "kbeval", "compare", str(self.baseline), str(right)],
+            cwd=ROOT, capture_output=True, encoding="utf-8",
+        )
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertIn(f"{config} 的 {qid} 展示顺序与记录名次冲突", result.stderr)
+
     def test_compare_rejects_question_missing_from_both_configs(self):
         config = "heading/bigram/3"
         report = json.loads(self.baseline.read_bytes())
@@ -599,7 +714,7 @@ class CommandTests(unittest.TestCase):
         left = self.directory / "missing-before.json"
         right = self.directory / "missing-after.json"
         left.write_text(json.dumps(report), encoding="utf-8")
-        report["configs"]["heading/bm25/1"]["results"]["Q01"]["rank"] = None
+        report["configs"]["heading/bm25/1"]["results"]["Q01"] = {"rank": None}
         right.write_text(json.dumps(report), encoding="utf-8")
 
         with self.assertRaises(subprocess.CalledProcessError) as caught:
