@@ -9,6 +9,7 @@ from .chunk import Chunk
 
 _CHINESE = r"\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U000323af"
 _RUNS = re.compile(rf"[{_CHINESE}]+|[a-z0-9]+")
+_BM25_RUNS = re.compile(rf"[0-9]+(?:\.[0-9]+)+(?![a-z0-9]|\.[0-9])|{_RUNS.pattern}")
 _BIGRAM_RUNS = re.compile(rf"[{_CHINESE}a-z0-9]+")
 _FULLWIDTH_ALNUM = str.maketrans(
     "ａｂｃｄｅｆｇｈｉｊｋｌｍｎｏｐｑｒｓｔｕｖｗｘｙｚ０１２３４５６７８９",
@@ -40,7 +41,7 @@ def _bigrams(run: str):
 
 def bm25_terms(text: str) -> list[str]:
     terms = []
-    for run in _RUNS.findall(text.lower().translate(_FULLWIDTH_ALNUM)):
+    for run in _BM25_RUNS.findall(text.lower().translate(_FULLWIDTH_ALNUM)):
         if run.isascii():
             terms.append(run)
         else:

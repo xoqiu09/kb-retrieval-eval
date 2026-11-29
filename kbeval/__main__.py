@@ -323,6 +323,8 @@ def load_synonyms() -> dict[str, list[str]]:
     for wording, phrases in synonyms.items():
         if not wording.strip():
             raise ValueError("同义词条目名称为空")
+        if wording != wording.strip():
+            raise ValueError(f"synonyms.json 中的同义词条目 {wording!r} 名称首尾不能有空白")
         if not isinstance(phrases, list) or not all(isinstance(phrase, str) for phrase in phrases):
             raise ValueError(f"同义词条目“{wording}”的值应为文本列表")
     return synonyms

@@ -107,6 +107,16 @@ class ScoringTests(unittest.TestCase):
         for (_, score), expected in zip(ranked, [log(1.6) * 77 / 59, log(1.6) * 77 / 74, 0]):
             self.assertAlmostEqual(score, expected)
 
+    def test_bm25_ranks_the_matching_firmware_version_first(self):
+        texts = {"a.md": "固件 2.1 需要手动配网。", "b.md": "固件 1.2 需要扫码配网。"}
+        chunks = [Chunk(name, (), 0, len(text), text) for name, text in texts.items()]
+        index = BM25(chunks)
+
+        for version, expected in (("1.2", "b.md"), ("2.1", "a.md")):
+            with self.subTest(version=version):
+                ranked = index.rank(f"固件 {version} 如何配网？")
+                self.assertEqual(ranked[0][0].document, expected)
+
     def test_bigram_ranks_the_matching_filter_model_first(self):
         texts = {"a.md": "A款滤芯每月更换。", "b.md": "B款滤芯每季更换。"}
         chunks = [Chunk(name, (), 0, len(text), text) for name, text in texts.items()]
@@ -393,6 +403,33 @@ class CommandTests(unittest.TestCase):
         second = self.directory / "report-again.json"
         cli("eval", "--out", str(second))
         self.assertEqual(self.baseline.read_bytes(), second.read_bytes())
+
+    @unittest.skipUnless(shutil.which("git"), "Git is required to test checkout line endings")
+    def test_git_checkout_preserves_q07_and_base_recommendation(self):
+        source = self.directory / "checkout-source"
+        checkout = self.directory / "checkout"
+        checkout.mkdir()
+        shutil.copytree(ROOT / "data", source / "data")
+        attributes = ROOT / ".gitattributes"
+        if attributes.is_file():
+            shutil.copyfile(attributes, source / attributes.name)
+        env = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+        env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_ATTR_NOSYSTEM="1")
+        git = ["git", "-c", "core.autocrlf=true", "-c", f"core.attributesFile={os.devnull}"]
+        for args in (("init", "-q", "--template="), ("add", "--", "."),
+                     ("checkout-index", "--all", f"--prefix={checkout}/")):
+            subprocess.run([*git, *args], cwd=source, env=env,
+                           check=True, capture_output=True)
+        shutil.copytree(ROOT / "kbeval", checkout / "kbeval", ignore=shutil.ignore_patterns("__pycache__"))
+
+        for args, expected in (
+            (("explain", "Q07", "--config", "fixed-200-0/bm25/3"), "归因：答案被切断"),
+            (("eval", "--out", "report.json"), "推荐 heading/bigram/3。"),
+        ):
+            with self.subTest(command=args[0]):
+                result = subprocess.run([sys.executable, "-m", "kbeval", *args], cwd=checkout,
+                                        check=True, capture_output=True, encoding="utf-8")
+                self.assertIn(expected, result.stdout)
 
     def test_eval_and_export_preserve_input_files(self):
         for command, relative_path, use_symlink in (
