@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 from kbeval.__main__ import (
     _sentence_spans, build_report, explain, export_has_path, export_has_private_text, json_strings,
-    load_data, main, make_chunks, query_result,
+    load_data, load_held_out_questions, main, make_chunks, query_result,
 )
 from kbeval.chunk import Chunk, by_heading, fixed_width, gold_chunks
 from kbeval.metrics import summarize
@@ -33,12 +33,11 @@ def cli(*args: str) -> str:
 
 class ChunkTests(unittest.TestCase):
     def test_heading_paths_and_source_ranges(self):
-        text = "导语\n# 售后\n## 退货 ##\n### 运费\n正文\n## 保修\n# 安装\n正文"
+        text = "导语\n# 售后\n售后总则\n## 退货 ##\n### 运费\n正文\n## 保修\n# 安装\n正文"
         chunks = by_heading("manual.md", text)
         self.assertEqual([(chunk.title_path, chunk.text) for chunk in chunks], [
             ((), "导语\n"),
-            (("售后",), "# 售后\n"),
-            (("售后", "退货"), "## 退货 ##\n"),
+            (("售后",), "# 售后\n售后总则\n"),
             (("售后", "退货", "运费"), "### 运费\n正文\n"),
             (("售后", "保修"), "## 保修\n"),
             (("安装",), "# 安装\n正文"),
@@ -46,6 +45,49 @@ class ChunkTests(unittest.TestCase):
         for chunk in chunks:
             self.assertEqual(chunk.document, "manual.md")
             self.assertEqual(chunk.text, text[chunk.start:chunk.end])
+
+    def test_heading_keeps_answer_written_in_parent_title(self):
+        gold = "整机保修两年。"
+        text = f"# 保修多久？{gold} ##\r\n## 如何申请\r\n请联系客服。"
+        record = {"id": "Q01", "question": "整机保修多久？", "gold": gold}
+        report = build_report({"manual.md": text}, [record], include_text=True)
+
+        end = text.index("## 如何申请")
+        chunk_id = f"manual.md:0-{end}"
+        result = report["configs"]["heading/bm25/1"]["results"]["Q01"]
+        self.assertEqual(result["gold_chunks"], [chunk_id])
+        self.assertEqual(result["rank"], 1)
+        source = report["chunks"]["heading"][chunk_id]
+        self.assertEqual((source["start"], source["end"], source["text"]), (0, end, text[:end]))
+
+    def test_comment_only_parent_does_not_displace_q39(self):
+        documents, questions = load_data()
+        record = next(item for item in questions if item["id"] == "Q39")
+        text = documents["smart.md"].replace("## 故障码\n", "## 故障码\n<!-- 维护备注 -->\n")
+        documents["smart.md"] = text
+        report = build_report(documents, [record], include_text=False)
+
+        result = report["configs"]["heading/bm25/1"]["results"]["Q39"]
+        self.assertEqual(result["rank"], 1, result["top"])
+
+    def test_commented_headings_do_not_change_the_explained_source(self):
+        gold = "屏幕提示 E02 表示水箱没有装到位。"
+        text = ("# 手册\r\n## E02\r\n<!--\r\n### 草稿\r\n-->\r\n" + " " * 200
+                + f"\r\n{gold}\r\n## E07\r\n请立即断电。")
+        record = {"id": "Q01", "question": "水箱没有装到位？", "gold": gold}
+
+        for chunking, start, end in (
+            ("heading", text.index("## E02"), text.index("## E07")),
+            ("fixed-200-0", 200, len(text)),
+        ):
+            with (
+                self.subTest(chunking=chunking),
+                patch("sys.stdout", new_callable=StringIO) as stdout,
+            ):
+                explain({"manual.md": text}, record, f"{chunking}/bm25/1")
+                first = stdout.getvalue().splitlines()[2]
+                self.assertIn(f"1. manual.md [{start}, {end})｜片段起点所在章节：手册 / E02｜", first)
+                self.assertIn("｜含标准原句", first)
 
     def test_chunk_titles_ignore_headings_inside_fenced_code(self):
         for opening, closing in (("~~~", "~~~"), ("````python\n```", "````")):
@@ -275,6 +317,28 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(after_row["recall"], before_row["recall"])
         self.assertEqual(after["chunks"][chunking], before["chunks"][chunking])
 
+    def test_eval_excludes_comment_only_fixed_chunks_from_ranking_and_count(self):
+        documents, questions = load_data()
+        held_out = load_held_out_questions(documents, questions, ROOT / "data" / "held_out.jsonl")
+        before = build_report(documents, questions, include_text=False, held_out=held_out)
+        config = "fixed-200-0/bigram/5"
+        before_row = before["held_out"]["configs"][config]
+        self.assertEqual(before_row["results"]["H02"]["rank"], 5)
+
+        for comment in ("<!-- 维护备注 -->", "<!-- " + "维护备注" * 100 + " -->"):
+            with self.subTest(comment_length=len(comment)):
+                after = build_report(
+                    documents | {"00-draft.md": comment}, questions, include_text=False, held_out=held_out,
+                )
+                row = after["held_out"]["configs"][config]
+                self.assertEqual(row["results"]["H02"]["rank"], 5)
+                self.assertEqual(row["recall"], before_row["recall"])
+                self.assertEqual(row["chunk_count"], before_row["chunk_count"])
+                for chunking in ("fixed-200-0", "fixed-200-50"):
+                    chunks = after["chunks"][chunking]
+                    self.assertEqual(chunks, before["chunks"][chunking])
+                    self.assertEqual(after["configs"][f"{chunking}/bm25/5"]["chunk_count"], len(chunks))
+
     def test_load_data_checks_the_full_sentence_across_a_soft_line_break(self):
         data = self.directory / "wrapped-gold"
         shutil.copytree(ROOT / "data", data)
@@ -460,12 +524,12 @@ class CommandTests(unittest.TestCase):
                         )
                         self.assertEqual(row["results"][item["id"]]["gold_chunks"], expected)
 
-        self.assertEqual(configs["heading/bm25/3"]["results"]["Q03"]["rank"], 3)
+        self.assertEqual(configs["heading/bm25/3"]["results"]["Q03"]["rank"], 2)
         self.assertEqual(configs["heading/bigram/3"]["results"]["Q03"]["rank"], 1)
 
     def test_eval_uses_the_requested_recall_cutoff(self):
         configs = self.report["configs"]
-        self.assertEqual(configs["heading/bm25/1"]["recall"], 37 / 40)
+        self.assertEqual(configs["heading/bm25/1"]["recall"], 38 / 40)
         self.assertEqual(configs["heading/bm25/3"]["recall"], 39 / 40)
 
     def test_recommendation_prefers_mrr_when_recall_ties(self):
@@ -728,11 +792,11 @@ class CommandTests(unittest.TestCase):
         config, qid = "heading/bm25/3", "Q03"
         report = json.loads(self.baseline.read_bytes())
         row = report["configs"][config]["results"][qid]
-        first, third = row["top"][0], row["top"][2]
-        self.assertEqual(row["rank"], 3)
-        self.assertIn(third["chunk"], row["gold_chunks"])
+        first, second = row["top"][:2]
+        self.assertEqual(row["rank"], 2)
+        self.assertIn(second["chunk"], row["gold_chunks"])
         self.assertNotIn(first["chunk"], row["gold_chunks"])
-        first["chunk"], third["chunk"] = third["chunk"], first["chunk"]
+        first["chunk"], second["chunk"] = second["chunk"], first["chunk"]
 
         right = self.directory / "conflicting-gold-rank.json"
         right.write_text(json.dumps(report), encoding="utf-8")
@@ -798,6 +862,12 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(len(ahead), row["rank"] - 1)
         self.assertEqual(ahead[0], row["top"][0]["chunk"])
         self.assertIn(f"排在首个含原句块之前的块：{', '.join(ahead)}", displaced)
+
+    def test_explain_q39_ranks_the_e02_answer_first(self):
+        lines = cli("explain", "Q39", "--config", "heading/bm25/1").splitlines()
+        top = lines[2:4]
+        self.assertIn("屏幕提示 E02 表示水箱没有装到位。", top[1].strip(), top)
+        self.assertIn("联网与故障提示 / 故障码 / E02", top[0])
 
     def test_explain_reports_zero_score_tie_at_cutoff(self):
         documents = {"b.md": "水杯。", "a.md": "奶茶。"}

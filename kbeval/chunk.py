@@ -7,6 +7,7 @@ _HEADING_OR_FENCE = re.compile(
     r"^ {0,3}(?:(#{1,6})(?:[ \t]+([^\r\n]*)|(?=\r?$))|(?P<fence>`{3,}|~{3,})(?P<info>[^\r\n]*))",
     re.MULTILINE,
 )
+SENTENCE = re.compile(r"[^。！？!?]+[。！？!?]+")
 
 
 @dataclass(frozen=True)
@@ -49,29 +50,35 @@ def _headings(text: str) -> list[tuple[int, tuple[str, ...]]]:
     return headings
 
 
-def by_heading(document: str, text: str) -> list[Chunk]:
-    headings = _headings(text)
-    ends = [offset for offset, _ in headings[1:]] + [len(text)]
-    return [
-        Chunk(document, path, start, end, text[start:end])
-        for (start, path), end in zip(headings, ends)
-        if text[start:end].strip()
-    ]
+def by_heading(document: str, text: str, *, visible: str | None = None) -> list[Chunk]:
+    visible = text if visible is None else visible
+    headings = _headings(visible)
+    following = headings[1:] + [(len(text), ())]
+    chunks = []
+    for (start, path), (end, next_path) in zip(headings, following):
+        piece = visible[start:end]
+        if not piece.strip():
+            continue
+        if (path and len(next_path) > len(path) and not piece.partition("\n")[2].strip()
+                and not SENTENCE.search(path[-1])):
+            continue
+        chunks.append(Chunk(document, path, start, end, text[start:end]))
+    return chunks
 
 
-def fixed_width(document: str, text: str, size: int, overlap: int) -> list[Chunk]:
+def fixed_width(document: str, text: str, size: int, overlap: int, *, visible: str | None = None) -> list[Chunk]:
     if size <= 0 or not 0 <= overlap < size:
         raise ValueError("需要满足 0 ≤ 重叠字数 < 切块字数")
 
-    headings = _headings(text)
+    visible = text if visible is None else visible
+    headings = _headings(visible)
     offsets = [offset for offset, _ in headings]
     chunks = []
     for start in range(0, len(text), size - overlap):
         end = min(start + size, len(text))
-        piece = text[start:end]
-        if piece.strip():
+        if visible[start:end].strip():
             _, path = headings[bisect_right(offsets, start) - 1]
-            chunks.append(Chunk(document, path, start, end, piece))
+            chunks.append(Chunk(document, path, start, end, text[start:end]))
         if end == len(text):
             break
     return chunks

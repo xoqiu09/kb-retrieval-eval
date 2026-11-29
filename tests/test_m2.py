@@ -147,7 +147,7 @@ class ExpansionCommandTests(unittest.TestCase):
         self.assertIn("首个含标准原句的块排第 1 名。", explained.stdout)
         title = " / ".join(source["title_path"])
         self.assertIn(
-            f"1. {source['document']} [{source['start']}, {source['end']})｜{title}"
+            f"1. {source['document']} [{source['start']}, {source['end']})｜片段起点所在章节：{title}"
             f"｜得分 {hit['score']:.4f}｜含标准原句",
             explained.stdout.splitlines(),
         )
@@ -161,7 +161,7 @@ class ExpansionCommandTests(unittest.TestCase):
                 report = json.loads(path.read_bytes())
                 self.assertEqual(report["expansion_weight"], weight)
                 if weight:
-                    self.assertEqual(report["recommendation"]["config"], config)
+                    self.assertEqual(report["recommendation"]["config"], "heading/bm25/3/expanded")
                 result = report["configs"][config]["results"]["Q34"]
                 self.assertEqual(result["rank"], rank)
 
@@ -210,16 +210,16 @@ class ExpansionCommandTests(unittest.TestCase):
                 self.assertIn("1. b.md [0, 10)", explained.getvalue())
 
     def test_explain_reports_the_held_out_miss_from_eval(self):
-        config = "heading/bm25/3"
+        config = "heading/bm25/1"
         result = self.report["held_out"]["configs"][config]["results"]["H02"]
-        self.assertEqual(result["rank"], 4)
+        self.assertEqual(result["rank"], 3)
 
         explained = subprocess.run(
             [sys.executable, "-m", "kbeval", "explain", "H02", "--config", config],
             cwd=ROOT, capture_output=True, encoding="utf-8",
         )
         self.assertEqual(explained.returncode, 0, explained.stderr)
-        self.assertIn("首个含标准原句的块排第 4 名。", explained.stdout)
+        self.assertIn("首个含标准原句的块排第 3 名。", explained.stdout)
         self.assertIn(f"归因：{result['diagnosis']['reason']}", explained.stdout)
 
     def test_expansion_off_reproduces_all_m1_configs(self):
@@ -227,8 +227,8 @@ class ExpansionCommandTests(unittest.TestCase):
         cli("eval", "--out", str(path))
         baseline = json.loads(path.read_bytes())
         expected_non_first = {
-            "heading/bm25": {"Q03": 3, "Q34": 16, "Q39": 2},
-            "heading/bigram": {"Q34": 12},
+            "heading/bm25": {"Q03": 2, "Q34": 16},
+            "heading/bigram": {"Q34": 10},
             "fixed-200-0/bm25": {"Q06": None, "Q07": None, "Q10": None, "Q26": None, "Q34": 11},
             "fixed-200-0/bigram": {"Q06": None, "Q07": None, "Q10": None, "Q26": None, "Q34": 7},
             "fixed-200-50/bm25": {"Q34": 15},
@@ -261,7 +261,7 @@ class ExpansionCommandTests(unittest.TestCase):
             output[output.index(row) + 1],
             "  Q39｜第 1 名 → 第 2 名｜新超过标准答案块：smart.md:292-378",
         )
-        self.assertIn("18 格，共 720 项逐题对比：变好 23，变坏 3，不变 694。", output)
+        self.assertIn("18 格，共 720 项逐题对比：变好 18，变坏 6，不变 696。", output)
 
     def test_compare_lists_all_displacing_chunks_at_cutoff_one(self):
         config = "heading/bigram/1"
@@ -347,8 +347,8 @@ class ExpansionCommandTests(unittest.TestCase):
             self.assertEqual(set(row["results"]), {f"Q{i:02}" for i in range(1, 41)})
             self.assertEqual(set(held["configs"][name]["results"]), held_ids)
         for name in ("heading/bm25/3", "heading/bm25/3/expanded"):
-            self.assertEqual(held["configs"][name]["recall"], 7 / 8)
-            self.assertAlmostEqual(held["configs"][name]["mrr"], 0.90625)
+            self.assertEqual(held["configs"][name]["recall"], 1)
+            self.assertAlmostEqual(held["configs"][name]["mrr"], (6 + 1 / 2 + 1 / 3) / 8)
         for name, score in (("heading/bigram/1", 2), ("heading/bigram/1/expanded", 2.5)):
             h01 = held["configs"][name]["results"]["H01"]
             self.assertEqual(h01["rank"], 1)
@@ -357,6 +357,31 @@ class ExpansionCommandTests(unittest.TestCase):
             "留出题（8 题）",
             "18 格，共 144 项逐题对比：变好 0，变坏 0，不变 144。",
         ])
+
+    def test_eval_rejects_identical_questions_with_conflicting_answers(self):
+        data = self.directory / "conflicting-answers"
+        copytree(ROOT / "data", data)
+        questions_file = data / "questions.jsonl"
+        questions = [json.loads(line) for line in questions_file.read_text(encoding="utf-8").splitlines()]
+        q39 = next(item for item in questions if item["id"] == "Q39")
+        q40 = next(item for item in questions if item["id"] == "Q40")
+        q40["question"] = f" {q39['question']} "
+        questions_file.write_text("\n".join(map(json.dumps, questions)), encoding="utf-8")
+        output = self.directory / "conflicting-answers.json"
+
+        with (
+            patch("kbeval.__main__.DATA", data),
+            patch("sys.argv", ["kbeval", "eval", "--expand", "--out", str(output)]),
+            patch("sys.stdout", new_callable=StringIO),
+            patch("sys.stderr", new_callable=StringIO) as stderr,
+            patch("kbeval.__main__.build_report", wraps=build_report) as score,
+        ):
+            with self.assertRaises(SystemExit) as caught:
+                main()
+            self.assertEqual(caught.exception.code, 2)
+            self.assertIn("问题相同但标准原句不同：Q39、Q40", stderr.getvalue())
+            score.assert_not_called()
+            self.assertFalse(output.exists())
 
     def test_eval_rejects_an_original_question_in_held_out_data(self):
         data = self.directory / "duplicate-data"
@@ -494,6 +519,36 @@ class ExpansionCommandTests(unittest.TestCase):
         ):
             with self.subTest(expected=expected):
                 self.assertIn(expected, readme, f"README 缺少：{expected}")
+
+    def test_hidden_comments_do_not_change_expanded_search_results(self):
+        data = self.directory / "hidden-search-terms"
+        copytree(ROOT / "data", data)
+        draft = data / "kb" / "draft.md"
+        output = self.directory / "hidden-search-terms.json"
+
+        with patch("kbeval.__main__.DATA", data):
+            for comment in ("", "\n<!-- 遥测档案可以回查多长历史？ -->"):
+                draft.write_text(f"纸箱回收。{comment}", encoding="utf-8")
+                with (
+                    patch("sys.argv", ["kbeval", "eval", "--expand", "--out", str(output)]),
+                    patch("sys.stdout", new_callable=StringIO),
+                ):
+                    main()
+                report = json.loads(output.read_bytes())
+
+                for retriever in ("bm25", "bigram"):
+                    config = f"heading/{retriever}/1/expanded"
+                    with self.subTest(comment=bool(comment), retriever=retriever, command="eval"):
+                        result = report["configs"][config]["results"]["Q34"]
+                        self.assertEqual(result["rank"], 1, result["top"][0]["chunk"])
+                    with (
+                        self.subTest(comment=bool(comment), retriever=retriever, command="explain"),
+                        patch("sys.argv", ["kbeval", "explain", "Q34", "--config", config]),
+                        patch("sys.stdout", new_callable=StringIO) as explained,
+                    ):
+                        main()
+                        first = explained.getvalue().splitlines()[2]
+                        self.assertIn("1. account.md [290, 374)", first)
 
     def test_eval_uses_the_configured_expansion_weight(self):
         path = self.directory / "weighted.json"
