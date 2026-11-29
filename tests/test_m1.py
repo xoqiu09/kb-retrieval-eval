@@ -549,6 +549,20 @@ class CommandTests(unittest.TestCase):
             "heading/bm25/1｜变好 0 题：无｜变坏 1 题：Q02｜不变 4 题",
             "heading/bm25/3｜变好 2 题：Q01, Q05｜变坏 1 题：Q02｜不变 2 题",
             "2 格，共 10 项逐题对比：变好 2，变坏 2，不变 6。",
+            "这里的“不变”只看指定的前几名。范围外的名次变化仍可能改变推荐。",
+        ])
+
+        for path in (left, right):
+            report = json.loads(path.read_bytes())
+            report["held_out"] = {
+                "questions": [{"id": "H01", "question": "如何签收？", "gold": "请当面签收。"}],
+                "configs": {"heading/bm25/3": {"results": {"H01": {"rank": 1}}}},
+            }
+            path.write_text(json.dumps(report), encoding="utf-8")
+
+        self.assertEqual(cli("compare", str(left), str(right)).splitlines()[-2:], [
+            "1 格，共 1 项逐题对比：变好 0，变坏 0，不变 1。",
+            "这里的“不变”只看指定的前几名。范围外的名次变化仍可能改变推荐。",
         ])
 
     def test_compare_validates_result_and_rank_before_printing(self):

@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from kbeval.__main__ import CONFIGS, CUTOFFS, EXPANDED_SUFFIX, build_report, main
+from kbeval.__main__ import CONFIGS, CUTOFFS, EXPANDED_SUFFIX, build_report, load_synonyms, main
 from kbeval.__main__ import main
 from kbeval.chunk import Chunk
 from kbeval.metrics import reciprocal_rank
@@ -453,8 +453,9 @@ class ExpansionCommandTests(unittest.TestCase):
     def test_readme_matches_test_count_and_expansion_results(self):
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
         count = unittest.TestLoader().discover(str(ROOT / "tests"), top_level_dir=str(ROOT)).countTestCases()
+        held_out = self.report["held_out"]
         results = []
-        for label, dataset in (("原题", self.report), ("留出题", self.report["held_out"])):
+        for label, dataset in (("原题", self.report), ("留出题", held_out)):
             configs = dataset["configs"]
             changed = set()
             for name, (_, _, k) in CONFIGS.items():
@@ -465,13 +466,32 @@ class ExpansionCommandTests(unittest.TestCase):
                         changed.add(qid)
             results.append(f"{label} {len(changed)}/{len(dataset['questions'])}")
 
+        synonyms = load_synonyms()
+        expansions = {}
+        for item in held_out["questions"]:
+            expansion = expand_query(item["question"], synonyms)
+            if expansion:
+                expansions[item["id"]] = expansion
+        self.assertEqual(expansions, {"H01": "配送"})
+
+        held_configs = held_out["configs"]
+        for name in CONFIGS:
+            with self.subTest(config=name):
+                before = held_configs[name]["results"]["H01"]["rank"]
+                after = held_configs[f"{name}{EXPANDED_SUFFIX}"]["results"]["H01"]["rank"]
+                self.assertEqual(before, after)
+
         for pattern in (r"([0-9]+) 项全部通过", r"\bAll ([0-9]+) tests pass\b"):
             with self.subTest(pattern=pattern):
                 declared = re.search(pattern, readme)
                 self.assertIsNotNone(declared)
                 self.assertEqual(int(declared.group(1)), count)
 
-        for expected in ("、".join(results), "原题上的收益可能偏乐观。"):
+        for expected in (
+            "、".join(results),
+            "8 道留出题中，只有 H01 实际补入了搜索词“配送”，它的名次没有变化。",
+            "原题上的收益可能偏乐观。",
+        ):
             with self.subTest(expected=expected):
                 self.assertIn(expected, readme, f"README 缺少：{expected}")
 
