@@ -402,6 +402,7 @@ def compare_reports(left: dict, right: dict) -> None:
         compare_configs(left_held_out["configs"], right_held_out["configs"])
     else:
         compare_configs(left["configs"], right["configs"])
+    print("这里的“不变”只看指定的前几名。范围外的名次变化仍可能改变推荐。")
 
 
 def compare_configs(before_configs: dict, after_configs: dict, *, show_displacement: bool = False) -> None:
