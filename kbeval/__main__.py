@@ -1,5 +1,6 @@
 import argparse
 from collections.abc import Iterable, Iterator
+from dataclasses import replace
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
 import json
@@ -9,7 +10,7 @@ import re
 from stat import S_IMODE, S_ISREG
 from uuid import uuid4
 
-from .chunk import Chunk, by_heading, fixed_width, gold_chunks
+from .chunk import SENTENCE, Chunk, by_heading, fixed_width, gold_chunks
 from .diagnose import explain_miss
 from .metrics import reciprocal_rank, summarize
 from .retrieve import BM25, DEFAULT_EXPANSION_WEIGHT, BigramOverlap, ExpansionWeight, Ranked, expand_query
@@ -57,10 +58,9 @@ _SENTENCE_BLOCK_BREAK = re.compile(
     + r"|^(?P<indent> {0,3})(?:[-+*]|(?P<number>[0-9]{1,9})(?P<delimiter>[.)]))[ \t]+",
     re.MULTILINE,
 )
-_SENTENCE = re.compile(r"[^。！？!?]+[。！？!?]+")
 
 
-def _mask_html_comments(text: str) -> str:
+def _mask_html_comments(text: str, *, preserve_line_breaks: bool = False) -> str:
     if "<!--" not in text:
         return text
     parts = []
@@ -93,7 +93,10 @@ def _mask_html_comments(text: str) -> str:
             parts.append(text[end:marker.start()])
             end = len(text) if closing == -1 else closing + len("-->")
             # Keep character offsets aligned with the unmodified source.
-            parts.append(" " * (end - marker.start()))
+            if preserve_line_breaks:
+                parts.append(re.sub(r"[^\r\n]", " ", text[marker.start():end]))
+            else:
+                parts.append(" " * (end - marker.start()))
             position = end
         elif marker["ticks"] and "\n" in marker[0]:
             start_of_line = text.rfind("\n", 0, marker.start()) + 1
@@ -143,7 +146,7 @@ def _sentence_spans(documents: dict[str, str]) -> dict[str, dict[str, list[tuple
     for document, text in documents.items():
         visible = _mask_html_comments(text)
         for start, end in _sentence_blocks(visible):
-            for match in _SENTENCE.finditer(visible, start, end):
+            for match in SENTENCE.finditer(visible, start, end):
                 sentence = match[0].strip()
                 span = (match.end() - len(sentence), match.end())
                 if text[span[0]:span[1]] == sentence:
@@ -168,6 +171,7 @@ def load_questions(documents: dict[str, str], path: Path) -> list[dict[str, str]
     sentences = _sentence_spans(documents)
     questions = []
     seen = set()
+    answers = {}
     for record in read_question_records(path):
         qid, question, gold = (record[key] for key in ("id", "question", "gold"))
         if not isinstance(qid, str) or not qid.strip() or qid in seen:
@@ -179,6 +183,9 @@ def load_questions(documents: dict[str, str], path: Path) -> list[dict[str, str]
         if len(sentences[gold]) > 1:
             candidates = ", ".join(sorted(sentences[gold]))
             raise ValueError(f"标准原句出现在多篇文档中：{qid}（{candidates}）。请改用能明确适用对象的标准原句")
+        previous_id, previous_gold = answers.setdefault(question.strip(), (qid, gold))
+        if gold != previous_gold:
+            raise ValueError(f"问题相同但标准原句不同：{previous_id}、{qid}")
         seen.add(qid)
         questions.append({"id": qid, "question": question, "gold": gold})
     if not questions:
@@ -207,12 +214,19 @@ def make_chunks(documents: dict[str, str], chunking: str) -> list[Chunk]:
     overlap = CHUNKINGS[chunking]
     chunks = []
     for document, text in documents.items():
+        visible = _mask_html_comments(text, preserve_line_breaks=True)
         if overlap is None:
-            pieces = by_heading(document, text)
+            pieces = by_heading(document, text, visible=visible)
         else:
-            pieces = fixed_width(document, text, 200, overlap)
+            pieces = fixed_width(document, text, 200, overlap, visible=visible)
         chunks.extend(pieces)
     return chunks
+
+
+def _chunks_for_scoring(documents: dict[str, str], chunks: list[Chunk]) -> list[Chunk]:
+    # Mask the whole document so comments spanning chunk boundaries stay hidden.
+    visible = {document: _mask_html_comments(text) for document, text in documents.items()}
+    return [replace(chunk, text=visible[chunk.document][chunk.start:chunk.end]) for chunk in chunks]
 
 
 def query_result(
@@ -264,7 +278,8 @@ def build_report(
             for chunk in chunks:
                 chunk_index[chunking][chunk.id]["text"] = chunk.text
 
-        indexes = {name: index_type(chunks) for name, index_type in RETRIEVERS.items()}
+        scoring_chunks = _chunks_for_scoring(documents, chunks)
+        indexes = {name: index_type(scoring_chunks) for name, index_type in RETRIEVERS.items()}
         for records, dataset_configs in datasets:
             matches = {item["id"]: gold_chunks(chunks, sentences.get(item["gold"], {})) for item in records}
             modes = {"": dict.fromkeys(matches, "")}
@@ -548,7 +563,7 @@ def explain(
     chunks = make_chunks(documents, chunking)
     lookup = {chunk.id: chunk for chunk in chunks}
     expansion = expand_query(record["question"], load_synonyms()) if config.endswith(EXPANDED_SUFFIX) else ""
-    ranked = RETRIEVERS[retriever](chunks).rank(
+    ranked = RETRIEVERS[retriever](_chunks_for_scoring(documents, chunks)).rank(
         record["question"], expansion=expansion, expansion_weight=expansion_weight,
     )
     spans = _sentence_spans(documents).get(record["gold"], {})
@@ -562,7 +577,7 @@ def explain(
         chunk = lookup[hit["chunk"]]
         title = " / ".join(chunk.title_path) or "无标题"
         marker = "｜含标准原句" if chunk.id in result["gold_chunks"] else ""
-        print(f"{pos}. {chunk.document} [{chunk.start}, {chunk.end})｜{title}｜得分 {hit['score']:.4f}{marker}")
+        print(f"{pos}. {chunk.document} [{chunk.start}, {chunk.end})｜片段起点所在章节：{title}｜得分 {hit['score']:.4f}{marker}")
         excerpt = " ".join(chunk.text.split())
         print(f"   {excerpt[:90]}{'…' if len(excerpt) > 90 else ''}")
     rank = result["rank"]
