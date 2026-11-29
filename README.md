@@ -18,12 +18,15 @@
 
 [在线演示](https://xoqiu.cn/retrieval-demo/index.html) · [GitHub 仓库](https://github.com/xoqiu09/kb-retrieval-eval)
 
-克隆后在仓库根目录运行。第一条生成评测报告，第二条演示怎样判断标准原句是否完整。第 7 题排第一的片段保留了城区条件和截止时间，开头少了一个“加”字。因为没有片段包含完整原句，评测将它计为漏检。
+克隆后在仓库根目录运行。先生成评测报告，再用两种切块设置解释第 7 题。
 
 ```sh
 python3 -m kbeval eval --out ./retrieval-report.json
 python3 -m kbeval explain Q07 --config fixed-200-0/bm25/3
+python3 -m kbeval explain Q07 --config fixed-200-50/bm25/3
 ```
+
+无重叠时，排第 1 的片段保留了城区条件和截止时间，开头少了[标准原句](data/kb/delivery.md#L11)里的“加”字。因为没有片段包含完整原句，评测将它计为漏检。保留 50 字重叠后，含完整原句的片段排第 1。
 
 数据全是虚构的，未接入真实模型，也没有真实用户参与。我负责设定需求和验收标准，指导 AI 编程工具实现。
 
@@ -52,11 +55,16 @@ python3 -m kbeval eval --out /tmp/kbeval-w19p1-b.json
 python3 -m kbeval compare /tmp/kbeval-w19p1-a.json /tmp/kbeval-w19p1-b.json
 ```
 
-[快速运行](#快速运行)中的 Q07 示例显示原句被切断。改用下面的配置保留 50 字重叠，完整原句会回到结果里。配置写作 `切块/检索器/k`，取值分别为 `heading`、`fixed-200-0`、`fixed-200-50`，`bm25`、`bigram`，以及 `1`、`3`、`5`。
+终端只逐格列出有变化的设置，最后给出总数。要在一次比较里看到变好和变坏，先用 `--expand` 生成一份同时包含关闭和开启同义词扩展结果的报告，再把这份报告交给 `compare`。同义词扩展会把相关说法补进搜索词。
 
 ```sh
-python3 -m kbeval explain Q07 --config fixed-200-50/bm25/3
+python3 -m kbeval eval --expand --out /tmp/kbeval-expanded.json
+python3 -m kbeval compare /tmp/kbeval-expanded.json
 ```
+
+原有 40 题中，`heading/bigram/1` 这一格显示 Q34 变好、Q39 变坏。另有 8 道留出题单独列出，18 格里的 144 项对比都不变。
+
+[快速运行](#快速运行)中的 Q07 命令用 `切块/检索器/k` 指定配置。取值分别为 `heading`、`fixed-200-0`、`fixed-200-50`，`bm25`、`bigram`，以及 `1`、`3`、`5`。
 
 解释扩展配置时，将报告中的 `expansion_weight` 传给 `--expansion-weight`，以复现原报告的排名。下面以权重 `0.2` 为例。
 
@@ -84,7 +92,7 @@ python3 -m unittest -v
 - 未命中时先检查有没有块完整包含原句。没有就归为“答案被切断”。如果首个含原句的块排在前 k 名之外，且得分低于第 k 名，就按当前检索器的规则检查问题与原句是否重合，BM25 用分词，bigram 用相邻字符对。没有重合就列出两组词或字符对，有重合就列出排在首个含原句块之前的块。
 - 先比 Recall@3，再比 MRR，最后选块数较少的设置。三项都相同时按矩阵顺序取第一项。只比较关闭同义词扩展的设置时，`heading/bigram/3` 和 `fixed-200-50/bm25/3` 都命中 39/40 题，前者的 MRR 为 0.97708，后者为 0.97667，因此推荐前者。用 `eval --expand` 按默认权重同时比较关闭和开启扩展的设置时，推荐 `fixed-200-50/bm25/3/expanded`（每段 200 字、重叠 50 字、用 BM25 并开启同义词扩展），40 道原题的标准原句都排在第 1 名。推荐只适用于这组虚构数据。
 
-## 每项测试证明什么
+## 代表性测试
 
 - `test_heading_paths_and_source_ranges` 逐块检查嵌套标题的路径和对应原文。
 - `test_fixed_windows_keep_exact_overlap_and_tail` 检查 0 和 50 字重叠、块起点的标题路径，以及最后一块保留末字。
