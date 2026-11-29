@@ -42,7 +42,7 @@ The policies and questions are fictional. The evaluation covered search only, us
 
 ## 怎么运行
 
-从仓库根目录运行。使用 Python 3.10 或更高版本，自带标准库即可离线运行。下面的 JSON 写到 macOS 和 Linux 的 `/tmp`，可以把 `--out` 换成你有写权限的位置。
+从仓库根目录运行。使用 Python 3.10 或更高版本，自带标准库即可离线运行。下面的 JSON 写到 macOS 和 Linux 的 `/tmp`，可以把 `--out` 换成你有写权限的位置。更换路径时，先创建输出文件的上一级目录，运行 `compare` 时使用实际写出的报告路径。
 
 跑两次完整评测，分别留下报告。每份报告包含 3 种切块方式、2 种检索器、3 个排名截点，共 18 格。`configs` 下有每格的 Recall、MRR、靠后命中和逐题结果，文件末尾是推荐设置及理由。
 
@@ -68,10 +68,10 @@ python3 -m kbeval compare /tmp/kbeval-expanded.json
 
 [快速运行](#快速运行)中的 Q07 命令用 `切块/检索器/k` 指定配置。取值分别为 `heading`、`fixed-200-0`、`fixed-200-50`，`bm25`、`bigram`，以及 `1`、`3`、`5`。
 
-解释扩展配置时，将报告中的 `expansion_weight` 传给 `--expansion-weight`，以复现原报告的排名。下面以权重 `0.2` 为例。
+解释扩展配置时，将报告中的 `expansion_weight` 传给 `--expansion-weight`，以复现原报告的排名。上一步生成的扩展报告使用默认权重 `0.5`。
 
 ```sh
-python3 -m kbeval explain Q34 --config fixed-200-50/bm25/3/expanded --expansion-weight 0.2
+python3 -m kbeval explain Q34 --config fixed-200-50/bm25/3/expanded --expansion-weight 0.5
 ```
 
 这条命令导出基础评测结果和虚构块原文，块的来源只记录文档文件名，重复导出逐字节一致。网站的构建脚本会合并同义词对照结果，并补上数据来源和提交版本，生成演示页读取的文件。
