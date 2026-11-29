@@ -107,6 +107,18 @@ class ScoringTests(unittest.TestCase):
         for (_, score), expected in zip(ranked, [log(1.6) * 77 / 59, log(1.6) * 77 / 74, 0]):
             self.assertAlmostEqual(score, expected)
 
+    def test_bigram_ranks_the_matching_filter_model_first(self):
+        texts = {"a.md": "A款滤芯每月更换。", "b.md": "B款滤芯每季更换。"}
+        chunks = [Chunk(name, (), 0, len(text), text) for name, text in texts.items()]
+        index = BigramOverlap(chunks)
+
+        ranked = index.rank("B款滤芯")
+        self.assertEqual([(chunk.document, score) for chunk, score in ranked], [("b.md", 3), ("a.md", 2)])
+        for question in ("B 款滤芯", "B-款滤芯"):
+            with self.subTest(question=question):
+                ranked = index.rank(question)
+                self.assertEqual([(chunk.document, score) for chunk, score in ranked], [("a.md", 2), ("b.md", 2)])
+
     def test_recall_and_mrr_match_hand_calculation(self):
         ranks = {"first": 1, "third": 3, "fifth": 5, "missing": None}
         mrr = (1 + 1 / 3 + 1 / 5) / 4
@@ -369,6 +381,53 @@ class CommandTests(unittest.TestCase):
         second = self.directory / "report-again.json"
         cli("eval", "--out", str(second))
         self.assertEqual(self.baseline.read_bytes(), second.read_bytes())
+
+    def test_eval_and_export_preserve_input_files(self):
+        for command, relative_path, use_symlink in (
+            ("export", "kb/synonyms.json", False),
+            ("eval", "kb/synonyms.json", False),
+            ("eval", "questions.jsonl", False),
+            ("eval", "held_out.jsonl", False),
+            ("export", "kb/returns.md", True),
+            ("eval", "kb/report.md", False),
+            ("export", "kb/report.md", False),
+            ("export", "kb/report.md", True),
+        ):
+            with (
+                self.subTest(command=command, source=relative_path, use_symlink=use_symlink),
+                TemporaryDirectory() as directory,
+            ):
+                data = Path(directory) / "data"
+                shutil.copytree(ROOT / "data", data)
+                source = data / relative_path
+                if relative_path == "kb/report.md":
+                    self.assertFalse(source.exists())
+                    original = None
+                else:
+                    original = source.read_bytes()
+                output = source
+                if use_symlink:
+                    output = Path(directory) / "report.json"
+                    output.symlink_to(source)
+                with (
+                    patch("kbeval.__main__.DATA", data),
+                    patch("sys.argv", ["kbeval", command, "--out", str(output)]),
+                    patch("sys.stdout", new_callable=StringIO),
+                    patch("sys.stderr", new_callable=StringIO) as stderr,
+                ):
+                    try:
+                        main()
+                    except SystemExit as error:
+                        exit_code = error.code
+                    else:
+                        exit_code = 0
+
+                if original is None:
+                    self.assertEqual((exit_code, source.exists()), (2, False), "退出码和目标文件是否存在")
+                    self.assertIn("报告不能写入知识库", stderr.getvalue())
+                else:
+                    self.assertEqual((exit_code, source.read_bytes() == original), (2, True))
+                    self.assertIn("不能覆盖评测输入文件", stderr.getvalue())
 
     def test_eval_rejects_missing_path_component_before_parent_reference(self):
         output = self.directory / "keep-report.json"

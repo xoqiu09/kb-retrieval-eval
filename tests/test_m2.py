@@ -129,6 +129,19 @@ class ExpansionCommandTests(unittest.TestCase):
                 self.assertIn(f"归因：{result['diagnosis']['reason']}", output)
                 self.assertIn(f"得分 {result['top'][0]['score']:.4f}", output)
 
+    def test_explain_reports_the_held_out_miss_from_eval(self):
+        config = "heading/bm25/3"
+        result = self.report["held_out"]["configs"][config]["results"]["H02"]
+        self.assertEqual(result["rank"], 4)
+
+        explained = subprocess.run(
+            [sys.executable, "-m", "kbeval", "explain", "H02", "--config", config],
+            cwd=ROOT, capture_output=True, encoding="utf-8",
+        )
+        self.assertEqual(explained.returncode, 0, explained.stderr)
+        self.assertIn("首个含标准原句的块排第 4 名。", explained.stdout)
+        self.assertIn(f"归因：{result['diagnosis']['reason']}", explained.stdout)
+
     def test_expansion_off_reproduces_all_m1_configs(self):
         path = self.directory / "m1.json"
         cli("eval", "--out", str(path))
