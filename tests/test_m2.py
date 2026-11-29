@@ -506,7 +506,7 @@ class ExpansionCommandTests(unittest.TestCase):
                 after = held_configs[f"{name}{EXPANDED_SUFFIX}"]["results"]["H01"]["rank"]
                 self.assertEqual(before, after)
 
-        for pattern in (r"([0-9]+) 项全部通过", r"\bAll ([0-9]+) tests pass\b"):
+        for pattern in (r"([0-9]+) 项全部通过", r"\bAll ([0-9]+) automated tests passed\b"):
             with self.subTest(pattern=pattern):
                 declared = re.search(pattern, readme)
                 self.assertIsNotNone(declared)
