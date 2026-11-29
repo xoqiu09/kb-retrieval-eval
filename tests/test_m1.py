@@ -119,6 +119,18 @@ class ScoringTests(unittest.TestCase):
                 ranked = index.rank(question)
                 self.assertEqual([(chunk.document, score) for chunk, score in ranked], [("a.md", 2), ("b.md", 2)])
 
+    def test_q40_ranks_e07_first_with_either_character_width(self):
+        documents, questions = load_data()
+        record = next(item for item in questions if item["id"] == "Q40")
+        chunks = make_chunks(documents, "heading")
+        for retriever in (BM25, BigramOverlap):
+            index = retriever(chunks)
+            for question in (record["question"], record["question"].replace("E07", "Ｅ０７")):
+                with self.subTest(retriever=retriever.__name__, question=question):
+                    first = index.rank(question)[0][0]
+                    self.assertEqual((first.document, first.title_path[-1]), ("smart.md", "E07"))
+                    self.assertIn(record["gold"], first.text)
+
     def test_recall_and_mrr_match_hand_calculation(self):
         ranks = {"first": 1, "third": 3, "fifth": 5, "missing": None}
         mrr = (1 + 1 / 3 + 1 / 5) / 4

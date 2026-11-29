@@ -1,3 +1,4 @@
+from decimal import Decimal
 from io import StringIO
 from math import fsum, log
 import json
@@ -37,21 +38,33 @@ class ExpansionScoringTests(unittest.TestCase):
         synonyms = {"E02": ["水箱没有装到位"], "refund": ["申请退款"]}
         for question, expected in (
             ("故障码e02？", "水箱没有装到位"),
+            ("故障码Ｅ０２？", "水箱没有装到位"),
             ("故障码 E020？", ""),
+            ("故障码 E02０？", ""),
             ("故障码 AE02？", ""),
             ("Refunds?", "申请退款"),
         ):
             with self.subTest(question=question):
                 self.assertEqual(expand_query(question, synonyms), expected)
 
+        wide_synonyms = {"Ｅ０２": synonyms["E02"]}
+        for question, expected in (("故障码 E02？", "水箱没有装到位"), ("故障码 Ｅ０２0？", "")):
+            with self.subTest(question=question, wording="Ｅ０２"):
+                self.assertEqual(expand_query(question, wide_synonyms), expected)
+
         documents = {"tank.md": "E02 表示水箱没有装到位。", "valve.md": "E020 表示阀门未就位。"}
-        questions = [{"id": "Q01", "question": "E020？", "gold": documents["valve.md"]}]
+        questions = [
+            {"id": qid, "question": question, "gold": documents["valve.md"]}
+            for qid, question in (("Q01", "E020？"), ("Q02", "E02０？"))
+        ]
         report = build_report(documents, questions, include_text=False, synonyms=synonyms)
         for retriever in ("bm25", "bigram"):
             for suffix in ("", EXPANDED_SUFFIX):
                 config = f"heading/{retriever}/1{suffix}"
-                with self.subTest(config=config):
-                    self.assertEqual(report["configs"][config]["results"]["Q01"]["rank"], 1)
+                for record in questions:
+                    qid = record["id"]
+                    with self.subTest(config=config, question=record["question"]):
+                        self.assertEqual(report["configs"][config]["results"][qid]["rank"], 1)
 
     def test_expansion_applies_hand_calculated_weights(self):
         texts = {"a.md": "无线", "b.md": "联网", "c.md": "线网"}
@@ -75,6 +88,35 @@ class ExpansionScoringTests(unittest.TestCase):
                     )
                     for chunk, score in ranked:
                         self.assertAlmostEqual(score, expected[chunk.document])
+
+    def test_bigram_decimal_tie_keeps_the_correct_answer_first(self):
+        documents = {"a.md": "退货请找售后。", "b.md": "填写售后商品寄回单。"}
+        questions = [{"id": "Q01", "question": "退货？", "gold": documents["a.md"]}]
+        report = build_report(
+            documents, questions, include_text=False,
+            synonyms={"退货": ["售后商品寄回单"]}, expansion_weight=0.2,
+        )
+
+        configs = report["configs"]
+        result = configs["heading/bigram/3/expanded"]["results"]["Q01"]
+        self.assertEqual(result["top"], [
+            {"chunk": "a.md:0-7", "score": 1.2},
+            {"chunk": "b.md:0-10", "score": 1.2},
+        ])
+        self.assertEqual(configs["heading/bigram/1/expanded"]["recall"], 1.0)
+
+    def test_bigram_keeps_close_decimal_scores_distinct(self):
+        documents = {"a.md": "甲乙丙丁戊己庚辛壬。", "b.md": "退货时甲乙丙丁。"}
+        questions = [{"id": "Q01", "question": "退货？", "gold": documents["a.md"]}]
+        report = build_report(
+            documents, questions, include_text=False,
+            synonyms={"退货": ["甲乙丙丁戊己庚辛壬"]}, expansion_weight=0.19999999999999998,
+        )
+
+        result = report["configs"]["heading/bigram/1/expanded"]["results"]["Q01"]
+        self.assertEqual(result["top"][0]["chunk"], "b.md:0-8")
+        self.assertEqual(result["rank"], 2)
+        self.assertEqual(result["diagnosis"]["reason"], "被相似段落挤掉")
 
 
 class ExpansionCommandTests(unittest.TestCase):
@@ -128,6 +170,44 @@ class ExpansionCommandTests(unittest.TestCase):
                 self.assertIn(f"首个含标准原句的块排第 {rank} 名。", output)
                 self.assertIn(f"归因：{result['diagnosis']['reason']}", output)
                 self.assertIn(f"得分 {result['top'][0]['score']:.4f}", output)
+
+    def test_eval_and_explain_preserve_a_precise_decimal_weight(self):
+        data = self.directory / "precise-weight-data"
+        kb = data / "kb"
+        kb.mkdir(parents=True)
+        first = "退货请找售后。"
+        second = "填写售后商品寄回单。"
+        (kb / "a.md").write_text(first, encoding="utf-8")
+        (kb / "b.md").write_text(second, encoding="utf-8")
+        (kb / "synonyms.json").write_text(json.dumps({"退货": ["售后商品寄回单"]}), encoding="utf-8")
+        (data / "questions.jsonl").write_text(
+            json.dumps({"id": "Q01", "question": "退货？", "gold": first}), encoding="utf-8",
+        )
+        (data / "held_out.jsonl").write_text(
+            json.dumps({"id": "H01", "question": "要填什么单？", "gold": second}), encoding="utf-8",
+        )
+        output = self.directory / "precise-weight.json"
+        weight = "0.20000000000000001"
+        config = "heading/bigram/1/expanded"
+        with patch("kbeval.__main__.DATA", data):
+            with (
+                patch("sys.argv", ["kbeval", "eval", "--expand", "--expansion-weight", weight, "--out", str(output)]),
+                patch("sys.stdout", new_callable=StringIO),
+            ):
+                main()
+            report = json.loads(output.read_bytes(), parse_float=Decimal)
+            with self.subTest(check="report weight"):
+                self.assertEqual(report["expansion_weight"], Decimal(weight))
+            with self.subTest(check="eval ranking"):
+                result = report["configs"][config]["results"]["Q01"]
+                self.assertEqual(result["top"][0]["chunk"], "b.md:0-10")
+            with (
+                patch("sys.argv", ["kbeval", "explain", "Q01", "--config", config, "--expansion-weight", weight]),
+                patch("sys.stdout", new_callable=StringIO) as explained,
+            ):
+                main()
+            with self.subTest(check="explain ranking"):
+                self.assertIn("1. b.md [0, 10)", explained.getvalue())
 
     def test_explain_reports_the_held_out_miss_from_eval(self):
         config = "heading/bm25/3"
@@ -308,6 +388,67 @@ class ExpansionCommandTests(unittest.TestCase):
                 self.assertIn("Q34", stderr.getvalue())
                 self.assertIn("H08", stderr.getvalue())
                 self.assertFalse(output.exists())
+
+    def test_eval_and_explain_reject_ids_shared_by_both_question_sets(self):
+        data = self.directory / "duplicate-id-data"
+        copytree(ROOT / "data", data)
+        held_out = data / "held_out.jsonl"
+        text = held_out.read_text(encoding="utf-8").replace('"id":"H02"', '"id":"Q01"')
+        held_out.write_text(text, encoding="utf-8")
+        output = self.directory / "duplicate-id-report.json"
+
+        for args in (
+            ["eval", "--expand", "--out", str(output)],
+            ["explain", "Q01", "--config", "heading/bm25/3"],
+        ):
+            with self.subTest(command=args[0]):
+                with (
+                    patch("kbeval.__main__.DATA", data),
+                    patch("sys.argv", ["kbeval", *args]),
+                    patch("sys.stdout", new_callable=StringIO) as stdout,
+                    patch("sys.stderr", new_callable=StringIO) as stderr,
+                ):
+                    with self.assertRaises(SystemExit) as caught:
+                        main()
+                self.assertEqual(caught.exception.code, 2)
+                self.assertIn("留出题与原有题的题号重复：Q01", stderr.getvalue())
+                self.assertEqual(stdout.getvalue(), "")
+                self.assertFalse(output.exists())
+
+    def test_original_explain_checks_held_out_ids_without_validating_their_answers(self):
+        data = self.directory / "invalid-held-out-answer-data"
+        copytree(ROOT / "data", data)
+        held_out = data / "held_out.jsonl"
+        records = [json.loads(line) for line in held_out.read_text(encoding="utf-8").splitlines()]
+        next(item for item in records if item["id"] == "H02")["gold"] = "这句标准原句不在语料中。"
+        held_out.write_text("\n".join(map(json.dumps, records)) + "\n", encoding="utf-8")
+        output = self.directory / "invalid-held-out-answer.json"
+        config = "heading/bm25/3"
+
+        with patch("kbeval.__main__.DATA", data):
+            for args in (["explain", "H02", "--config", config], ["eval", "--expand", "--out", str(output)]):
+                with self.subTest(command=args[0]):
+                    with (
+                        patch("sys.argv", ["kbeval", *args]),
+                        patch("sys.stderr", new_callable=StringIO) as stderr,
+                        self.assertRaises(SystemExit) as caught,
+                    ):
+                        main()
+                    self.assertEqual(caught.exception.code, 2)
+                    self.assertIn("语料中找不到标准原句：H02", stderr.getvalue())
+            self.assertFalse(output.exists())
+
+            with (
+                patch("sys.argv", ["kbeval", "explain", "Q01", "--config", config]),
+                patch("sys.stdout", new_callable=StringIO) as explained,
+                patch("sys.stderr", new_callable=StringIO) as stderr,
+            ):
+                try:
+                    main()
+                except SystemExit:
+                    self.fail(stderr.getvalue())
+            self.assertIn("Q01｜heading/bm25/3｜", explained.getvalue())
+            self.assertIn("首个含标准原句的块排第 1 名。", explained.getvalue())
 
     def test_readme_matches_test_count_and_expansion_results(self):
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
