@@ -525,17 +525,24 @@ class ExpansionCommandTests(unittest.TestCase):
                 self.assertIn("同义词条目“遥测档案”的值应为文本列表", stderr.getvalue())
                 self.assertFalse(output.exists())
 
-    def test_eval_rejects_blank_synonym_keys_before_scoring(self):
-        data = self.directory / "blank-synonym-keys"
+    def test_eval_rejects_blank_or_padded_synonym_keys_before_scoring(self):
+        data = self.directory / "invalid-synonym-keys"
         copytree(ROOT / "data", data)
         synonyms_path = data / "kb" / "synonyms.json"
         synonyms = json.loads(synonyms_path.read_bytes())
+        phrases = synonyms.pop("遥测档案")
 
-        for index, wording in enumerate(("", " \t　")):
+        cases = (
+            ("", "同义词条目名称为空"),
+            (" \t　", "同义词条目名称为空"),
+            ("遥测档案 ", "synonyms.json 中的同义词条目 '遥测档案 ' 名称首尾不能有空白"),
+            (" 遥测档案", "synonyms.json 中的同义词条目 ' 遥测档案' 名称首尾不能有空白"),
+        )
+        for index, (wording, expected) in enumerate(cases):
             with self.subTest(wording=wording):
-                output = self.directory / f"blank-synonym-key-{index}.json"
+                output = self.directory / f"invalid-synonym-key-{index}.json"
                 argv = ["kbeval", "eval", "--expand", "--out", str(output)]
-                synonyms_path.write_text(json.dumps(synonyms | {wording: ["云端日志"]}), encoding="utf-8")
+                synonyms_path.write_text(json.dumps(synonyms | {wording: phrases}), encoding="utf-8")
                 with (
                     patch("kbeval.__main__.DATA", data),
                     patch("kbeval.__main__.build_report", wraps=build_report) as score,
@@ -546,7 +553,7 @@ class ExpansionCommandTests(unittest.TestCase):
                     with self.assertRaises(SystemExit) as caught:
                         main()
                 self.assertEqual(caught.exception.code, 2)
-                self.assertIn("同义词条目名称为空", stderr.getvalue())
+                self.assertIn(expected, stderr.getvalue())
                 score.assert_not_called()
                 self.assertEqual(stdout.getvalue(), "")
                 self.assertFalse(output.exists())
