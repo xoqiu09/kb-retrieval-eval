@@ -235,11 +235,15 @@ def read_report(path: Path) -> dict:
 
 
 def write_report(output: Path, payload: bytes) -> None:
+    kb = DATA / "kb"
     try:
         mode = output.stat().st_mode
     except FileNotFoundError:
         # Check the original path before resolving anything through "..".
         output.parent.stat()
+        target = output.resolve()
+        if target.match("*.md") and target.parent.is_dir() and target.parent.samefile(kb):
+            raise ValueError(f"报告不能写入知识库 Markdown 路径：{output}")
         if output.is_symlink():
             output.write_bytes(payload)
             return
@@ -249,6 +253,14 @@ def write_report(output: Path, payload: bytes) -> None:
             output.write_bytes(payload)
             return
         output = output.resolve(strict=True)
+        destination = output.stat()
+        for source in (DATA / "questions.jsonl", DATA / "held_out.jsonl", kb / "synonyms.json", *kb.glob("*.md")):
+            try:
+                source_stat = source.stat()
+            except FileNotFoundError:
+                continue
+            if os.path.samestat(destination, source_stat):
+                raise ValueError(f"报告不能覆盖评测输入文件：{output}")
         # Opening without truncation checks write access to the existing file.
         os.close(os.open(output, os.O_WRONLY | getattr(os, "O_NONBLOCK", 0)))
 
@@ -490,6 +502,10 @@ def main() -> None:
         documents, questions = load_data()
         if args.command == "explain":
             record = next((record for record in questions if record["id"] == args.qid), None)
+            held_out_path = DATA / "held_out.jsonl"
+            if record is None and held_out_path.is_file():
+                held_out = load_questions(documents, held_out_path)
+                record = next((record for record in held_out if record["id"] == args.qid), None)
             if record is None:
                 raise ValueError(f"找不到题号：{args.qid}")
             weight = args.expansion_weight
