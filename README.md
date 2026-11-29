@@ -32,11 +32,13 @@ python3 -m kbeval explain Q07 --config fixed-200-50/bm25/3
 
 ## English overview
 
-Support teams need to know whether search returns the policy text their agents need.\
-The tool compares document splitting and search methods on fictional support questions.\
-It shows which questions improve or regress, explains misses, and links results to the source text.\
-All 68 tests pass on the current version. Deliberate code changes triggered the expected test failures.\
-I set the requirements and acceptance criteria and directed AI coding tools to build it. No live model or real users were involved.
+After a search change, can support agents still find the right returns or warranty policy? This tool compares ways to split and search policy documents. For each question, it shows where the passage containing the full policy sentence ranks, points to the source and explains misses.
+
+The setting selected on the 40 original questions added synonyms to searches. It ranked the correct passage first for all 40. On 8 questions set aside for a separate check, the same setting ranked it first for 3 and in the top three for all 8.
+
+All 68 automated tests passed, including checks against scores calculated by hand. Deliberately removing the overlap between passages made the corresponding test fail.
+
+The policies and questions are fictional. The evaluation covered search only, used no language model and involved no real users. I set the requirements, defined the acceptance criteria and directed AI coding tools during development.
 
 ## 怎么运行
 
