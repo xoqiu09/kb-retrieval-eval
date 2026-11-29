@@ -40,14 +40,68 @@ _EXPORT_PRIVATE_TEXT = re.compile(
     r"|(?<![0-9])1[3-9][0-9](?:[0-9]{8}|-[0-9]{4}-[0-9]{4})(?![0-9])"
     r"|-----BEGIN .*PRIVATE KEY-----"
 )
+_FENCE_LINE = r"^ {0,3}(?P<fence>`{3,}|~{3,})(?P<info>[^\r\n]*)"
+_COMMENT_OR_CODE = re.compile(
+    r"\\[\\<`]|<!--|" + _FENCE_LINE + r"|^(?P<indented> {4}| {0,3}\t)"
+    r"|(?<!`)(?P<ticks>`+)(?!`)"
+    # A code span may cross a soft line break within the same block.
+    r"(?:[^\r\n]|\r?\n(?![ \t]*\r?$| {0,3}(?:#{1,6}(?=[ \t]|\r?$)"
+    r"|`{3,}|~{3,}|<!--|(?:[-+*]|1[.)])[ \t])))*?"
+    r"(?<!`)(?P=ticks)(?!`)",
+    re.MULTILINE,
+)
 _SENTENCE_BLOCK_BREAK = re.compile(
     r"(?P<blank>\r?\n[ \t]*\r?\n)"
     r"|(?P<heading>^ {0,3}#{1,6}(?=[ \t]|\r?$)[^\r\n]*)"
-    r"|^ {0,3}(?P<fence>`{3,}|~{3,})(?P<info>[^\r\n]*)"
-    r"|^(?P<indent> {0,3})(?:[-+*]|(?P<number>[0-9]{1,9})(?P<delimiter>[.)]))[ \t]+",
+    + "|" + _FENCE_LINE
+    + r"|^(?P<indent> {0,3})(?:[-+*]|(?P<number>[0-9]{1,9})(?P<delimiter>[.)]))[ \t]+",
     re.MULTILINE,
 )
 _SENTENCE = re.compile(r"[^。！？!?]+[。！？!?]+")
+
+
+def _mask_html_comments(text: str) -> str:
+    if "<!--" not in text:
+        return text
+    parts = []
+    end = position = 0
+    fence = None
+    code_end = -1
+    while marker := _COMMENT_OR_CODE.search(text, position):
+        position = marker.end()
+        fence_marker, info = marker.group("fence", "info")
+        if fence_marker:
+            if fence is not None:
+                if fence_marker.startswith(fence) and not info.strip(" \t"):
+                    fence = None
+                    code_end = position
+            elif fence_marker[0] == "~" or "`" not in info:
+                fence = fence_marker
+        elif fence is not None:
+            continue
+        elif marker["indented"]:
+            previous_end = max(0, marker.start() - 1)
+            previous_start = text.rfind("\n", 0, previous_end) + 1
+            previous_block = _SENTENCE_BLOCK_BREAK.match(text, previous_start)
+            # An indented code block cannot interrupt a paragraph.
+            if (code_end >= previous_start or not text[previous_start:previous_end].strip()
+                    or (previous_block and previous_block["heading"])):
+                newline = text.find("\n", position)
+                code_end = position = len(text) if newline == -1 else newline
+        elif marker[0] == "<!--":
+            closing = text.find("-->", position)
+            parts.append(text[end:marker.start()])
+            end = len(text) if closing == -1 else closing + len("-->")
+            # Keep character offsets aligned with the unmodified source.
+            parts.append(" " * (end - marker.start()))
+            position = end
+        elif marker["ticks"] and "\n" in marker[0]:
+            start_of_line = text.rfind("\n", 0, marker.start()) + 1
+            block = _SENTENCE_BLOCK_BREAK.match(text, start_of_line)
+            if block and block["heading"]:
+                position = marker.end("ticks")
+    parts.append(text[end:])
+    return "".join(parts)
 
 
 def _sentence_blocks(text: str) -> Iterator[tuple[int, int]]:
@@ -87,11 +141,13 @@ def _sentence_blocks(text: str) -> Iterator[tuple[int, int]]:
 def _sentence_spans(documents: dict[str, str]) -> dict[str, dict[str, list[tuple[int, int]]]]:
     spans = {}
     for document, text in documents.items():
-        for start, end in _sentence_blocks(text):
-            for match in _SENTENCE.finditer(text, start, end):
+        visible = _mask_html_comments(text)
+        for start, end in _sentence_blocks(visible):
+            for match in _SENTENCE.finditer(visible, start, end):
                 sentence = match[0].strip()
                 span = (match.end() - len(sentence), match.end())
-                spans.setdefault(sentence, {}).setdefault(document, []).append(span)
+                if text[span[0]:span[1]] == sentence:
+                    spans.setdefault(sentence, {}).setdefault(document, []).append(span)
     return spans
 
 
@@ -365,6 +421,15 @@ def validate_results(name: str, expected_ids: set[str], *results: dict) -> None:
             rank = row.get("rank")
             if "rank" not in row or (rank is not None and (type(rank) is not int or rank <= 0)):
                 raise ValueError(f"{name} 的 {qid} 名次无效，须为正整数或 null")
+            if "top" in row and "gold_chunks" in row:
+                k = ALL_CONFIGS[name][2]
+                expected = rank if rank is not None and rank <= k else None
+                displayed = next(
+                    (index for index, hit in enumerate(row["top"], 1) if hit["chunk"] in row["gold_chunks"]),
+                    None,
+                )
+                if displayed != expected:
+                    raise ValueError(f"{name} 的 {qid} 展示顺序与记录名次冲突")
 
 
 def validate_comparison(left: dict, right: dict) -> None:
