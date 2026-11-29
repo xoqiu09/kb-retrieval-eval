@@ -1,5 +1,7 @@
 import argparse
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
+from decimal import Decimal, InvalidOperation
+from fractions import Fraction
 import json
 import os
 from pathlib import Path
@@ -10,7 +12,7 @@ from uuid import uuid4
 from .chunk import Chunk, by_heading, fixed_width, gold_chunks
 from .diagnose import explain_miss
 from .metrics import reciprocal_rank, summarize
-from .retrieve import BM25, DEFAULT_EXPANSION_WEIGHT, BigramOverlap, Ranked, expand_query
+from .retrieve import BM25, DEFAULT_EXPANSION_WEIGHT, BigramOverlap, ExpansionWeight, Ranked, expand_query
 
 
 DATA = Path(__file__).resolve().parents[1] / "data"
@@ -101,12 +103,16 @@ def load_data() -> tuple[dict[str, str], list[dict[str, str]]]:
     return documents, load_questions(documents, DATA / "questions.jsonl")
 
 
+def read_question_records(path: Path) -> Iterator[dict]:
+    for line in path.read_text(encoding="utf-8").splitlines():
+        yield json.loads(line)
+
+
 def load_questions(documents: dict[str, str], path: Path) -> list[dict[str, str]]:
     sentences = _sentence_spans(documents)
     questions = []
     seen = set()
-    for line in path.read_text(encoding="utf-8").splitlines():
-        record = json.loads(line)
+    for record in read_question_records(path):
         qid, question, gold = (record[key] for key in ("id", "question", "gold"))
         if not isinstance(qid, str) or not qid.strip() or qid in seen:
             raise ValueError(f"题号无效或重复：{qid}")
@@ -122,6 +128,23 @@ def load_questions(documents: dict[str, str], path: Path) -> list[dict[str, str]
     if not questions:
         raise ValueError("题库为空")
     return questions
+
+
+def check_held_out_ids(questions: list[dict[str, str]], held_out: Iterable[dict]) -> None:
+    original_ids = {item["id"] for item in questions}
+    shared_ids = original_ids.intersection(
+        item["id"] for item in held_out if isinstance(item, dict) and isinstance(item.get("id"), str)
+    )
+    if shared_ids:
+        raise ValueError(f"留出题与原有题的题号重复：{', '.join(sorted(shared_ids))}")
+
+
+def load_held_out_questions(
+    documents: dict[str, str], questions: list[dict[str, str]], path: Path,
+) -> list[dict[str, str]]:
+    held_out = load_questions(documents, path)
+    check_held_out_ids(questions, held_out)
+    return held_out
 
 
 def make_chunks(documents: dict[str, str], chunking: str) -> list[Chunk]:
@@ -147,10 +170,15 @@ def query_result(
         diagnosis = explain_miss(question, record["gold"], ranked, rank, k, retriever=retriever)
         if expansion and rank is not None and rank > k + 1 and "ahead" not in diagnosis:
             diagnosis["ahead"] = [chunk.id for chunk, _ in ranked[:rank - 1]]
+        if isinstance(diagnosis.get("tied_score"), Fraction):
+            diagnosis["tied_score"] = float(diagnosis["tied_score"])
     return {
         "rank": rank,
         "gold_chunks": sorted(gold_ids),
-        "top": [{"chunk": chunk.id, "score": score} for chunk, score in ranked[:k]],
+        "top": [
+            {"chunk": chunk.id, "score": float(score) if isinstance(score, Fraction) else score}
+            for chunk, score in ranked[:k]
+        ],
         "diagnosis": diagnosis,
     }
 
@@ -162,7 +190,7 @@ def chunk_metadata(chunk: Chunk) -> dict:
 def build_report(
     documents: dict[str, str], questions: list[dict[str, str]], *,
     include_text: bool, synonyms: dict[str, list[str]] | None = None,
-    expansion_weight: float = DEFAULT_EXPANSION_WEIGHT,
+    expansion_weight: ExpansionWeight = DEFAULT_EXPANSION_WEIGHT,
     held_out: list[dict[str, str]] | None = None,
 ) -> dict:
     configs = {}
@@ -231,7 +259,19 @@ def build_report(
 
 
 def read_report(path: Path) -> dict:
-    return json.loads(path.read_text(encoding="utf-8"))
+    return json.loads(path.read_text(encoding="utf-8"), parse_float=Decimal)
+
+
+def report_payload(report: dict) -> bytes:
+    weight = report.get("expansion_weight")
+    if isinstance(weight, Decimal):
+        # Keep the weight a JSON number and preserve the supplied decimal value.
+        fields = {key: value for key, value in report.items() if key != "expansion_weight"}
+        body = json.dumps(fields, ensure_ascii=False, indent=2)
+        text = f'{{\n  "expansion_weight": {weight},{body[1:]}'
+    else:
+        text = json.dumps(report, ensure_ascii=False, indent=2)
+    return (text + "\n").encode("utf-8")
 
 
 def write_report(output: Path, payload: bytes) -> None:
@@ -434,7 +474,7 @@ def compare_expansion(report: dict) -> None:
 
 def explain(
     documents: dict[str, str], record: dict[str, str], config: str, *,
-    expansion_weight: float = DEFAULT_EXPANSION_WEIGHT,
+    expansion_weight: ExpansionWeight = DEFAULT_EXPANSION_WEIGHT,
 ) -> None:
     chunking, retriever, k = ALL_CONFIGS[config]
     chunks = make_chunks(documents, chunking)
@@ -474,13 +514,23 @@ def explain(
         print(f"排在首个含原句块之前的块：{', '.join(diagnosis['ahead'])}")
 
 
+def parse_expansion_weight(value: str) -> Decimal:
+    try:
+        weight = Decimal(value)
+    except InvalidOperation as error:
+        raise argparse.ArgumentTypeError("扩展权重须为数字") from error
+    if not weight.is_finite() or not 0 <= weight < 1:
+        raise argparse.ArgumentTypeError("扩展权重须在 0 到 1 之间，不含 1")
+    return weight
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="python3 -m kbeval", description="知识库检索评测")
     commands = parser.add_subparsers(dest="command", required=True)
     evaluation = commands.add_parser("eval")
     evaluation.add_argument("--out", type=Path, required=True)
     evaluation.add_argument("--expand", action="store_true", help="同时评测关闭和开启同义词扩展")
-    evaluation.add_argument("--expansion-weight", type=float, help="扩展词权重，默认 0.5")
+    evaluation.add_argument("--expansion-weight", type=parse_expansion_weight, help="扩展词权重，默认 0.5")
     commands.add_parser("export").add_argument("--out", type=Path, required=True)
     comparison = commands.add_parser("compare")
     comparison.add_argument("a", type=Path)
@@ -488,7 +538,8 @@ def main() -> None:
     explanation = commands.add_parser("explain")
     explanation.add_argument("qid")
     explanation.add_argument("--config", choices=tuple(ALL_CONFIGS), required=True)
-    explanation.add_argument("--expansion-weight", type=float, help="扩展配置使用报告中的 expansion_weight，默认 0.5")
+    explanation.add_argument("--expansion-weight", type=parse_expansion_weight,
+                             help="扩展配置使用报告中的 expansion_weight，默认 0.5")
     args = parser.parse_args()
 
     try:
@@ -500,12 +551,15 @@ def main() -> None:
                 compare_reports(first, read_report(args.b))
             return
         documents, questions = load_data()
+        held_out_path = DATA / "held_out.jsonl"
         if args.command == "explain":
             record = next((record for record in questions if record["id"] == args.qid), None)
-            held_out_path = DATA / "held_out.jsonl"
-            if record is None and held_out_path.is_file():
-                held_out = load_questions(documents, held_out_path)
-                record = next((record for record in held_out if record["id"] == args.qid), None)
+            if held_out_path.is_file():
+                if record is None:
+                    held_out = load_held_out_questions(documents, questions, held_out_path)
+                    record = next((record for record in held_out if record["id"] == args.qid), None)
+                else:
+                    check_held_out_ids(questions, read_question_records(held_out_path))
             if record is None:
                 raise ValueError(f"找不到题号：{args.qid}")
             weight = args.expansion_weight
@@ -513,8 +567,6 @@ def main() -> None:
                 weight = DEFAULT_EXPANSION_WEIGHT
             elif not args.config.endswith(EXPANDED_SUFFIX):
                 raise ValueError("设置扩展权重时须使用以 /expanded 结尾的配置")
-            elif not 0 <= weight < 1:
-                raise ValueError("扩展权重须在 0 到 1 之间，不含 1")
             explain(documents, record, args.config, expansion_weight=weight)
             return
 
@@ -528,10 +580,8 @@ def main() -> None:
                 raise ValueError("演示数据含有隐私信息")
         if args.command == "eval" and args.expand:
             weight = DEFAULT_EXPANSION_WEIGHT if args.expansion_weight is None else args.expansion_weight
-            if not 0 <= weight < 1:
-                raise ValueError("扩展权重须在 0 到 1 之间，不含 1")
             synonyms = load_synonyms()
-            held_out = load_questions(documents, DATA / "held_out.jsonl")
+            held_out = load_held_out_questions(documents, questions, held_out_path)
             original_ids = {item["question"].strip(): item["id"] for item in questions}
             for item in held_out:
                 original_id = original_ids.get(item["question"].strip())
@@ -543,8 +593,7 @@ def main() -> None:
             if args.command == "eval" and args.expansion_weight is not None:
                 raise ValueError("设置扩展权重时须同时使用 --expand")
             report = build_report(documents, questions, include_text=export)
-        payload = (json.dumps(report, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-        write_report(args.out, payload)
+        write_report(args.out, report_payload(report))
         if export:
             print(f"已写出演示数据：{args.out}")
         else:

@@ -1,4 +1,6 @@
 from collections import Counter
+from decimal import Decimal
+from fractions import Fraction
 from math import log1p
 import re
 
@@ -8,17 +10,22 @@ from .chunk import Chunk
 _CHINESE = r"\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U000323af"
 _RUNS = re.compile(rf"[{_CHINESE}]+|[a-z0-9]+")
 _BIGRAM_RUNS = re.compile(rf"[{_CHINESE}a-z0-9]+")
+_FULLWIDTH_ALNUM = str.maketrans(
+    "ａｂｃｄｅｆｇｈｉｊｋｌｍｎｏｐｑｒｓｔｕｖｗｘｙｚ０１２３４５６７８９",
+    "abcdefghijklmnopqrstuvwxyz0123456789",
+)
 DEFAULT_EXPANSION_WEIGHT = 0.5
-Ranked = list[tuple[Chunk, float]]
+ExpansionWeight = float | Decimal
+Ranked = list[tuple[Chunk, int | float | Fraction]]
 
 
 def expand_query(question: str, synonyms: dict[str, list[str]]) -> str:
-    question = question.lower()
+    question = question.lower().translate(_FULLWIDTH_ALNUM)
     runs = set(_RUNS.findall(question))
     expansion = []
     for wording, phrases in synonyms.items():
-        key = wording.lower()
-        if wording.isascii() and wording.isalnum() and not (wording.isalpha() or wording.isdigit()):
+        key = wording.lower().translate(_FULLWIDTH_ALNUM)
+        if key.isascii() and key.isalnum() and not (key.isalpha() or key.isdigit()):
             matches = key in runs
         else:
             matches = key in question
@@ -33,7 +40,7 @@ def _bigrams(run: str):
 
 def bm25_terms(text: str) -> list[str]:
     terms = []
-    for run in _RUNS.findall(text.lower()):
+    for run in _RUNS.findall(text.lower().translate(_FULLWIDTH_ALNUM)):
         if run.isascii():
             terms.append(run)
         else:
@@ -61,8 +68,8 @@ class BM25:
             for term, frequency in frequencies.items()
         }
 
-    def rank(self, question: str, *, expansion: str = "", expansion_weight: float = DEFAULT_EXPANSION_WEIGHT) -> Ranked:
-        weights = dict.fromkeys(bm25_terms(expansion), expansion_weight)
+    def rank(self, question: str, *, expansion: str = "", expansion_weight: ExpansionWeight = DEFAULT_EXPANSION_WEIGHT) -> Ranked:
+        weights = dict.fromkeys(bm25_terms(expansion), float(expansion_weight))
         weights.update(dict.fromkeys(bm25_terms(question), 1))
         terms = sorted(weights.keys() & self.idf.keys())
         scored = []
@@ -77,7 +84,8 @@ class BM25:
 
 
 def bigram_set(text: str) -> set[str]:
-    return {pair for run in _BIGRAM_RUNS.findall(text.lower()) for pair in _bigrams(run)}
+    runs = _BIGRAM_RUNS.findall(text.lower().translate(_FULLWIDTH_ALNUM))
+    return {pair for run in runs for pair in _bigrams(run)}
 
 
 class BigramOverlap:
@@ -85,11 +93,14 @@ class BigramOverlap:
         self.chunks = chunks
         self.terms = [bigram_set(chunk.text) for chunk in chunks]
 
-    def rank(self, question: str, *, expansion: str = "", expansion_weight: float = DEFAULT_EXPANSION_WEIGHT) -> Ranked:
+    def rank(self, question: str, *, expansion: str = "", expansion_weight: ExpansionWeight = DEFAULT_EXPANSION_WEIGHT) -> Ranked:
         query = bigram_set(question)
         added = bigram_set(expansion) - query
+        weight = Fraction(str(expansion_weight)) if added else None
         scored = []
         for chunk, terms in zip(self.chunks, self.terms):
-            bonus = expansion_weight * len(added & terms) if added else 0
-            scored.append((chunk, len(query & terms) + bonus))
+            score = len(query & terms)
+            if weight is not None:
+                score += weight * len(added & terms)
+            scored.append((chunk, score))
         return _rank(scored)
