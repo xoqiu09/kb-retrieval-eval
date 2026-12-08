@@ -23,6 +23,7 @@ MODEL = "bge-small-zh-v1.5"
 QUERY_PREFIX = "为这个句子生成表示以用于检索相关文章："
 RRF_K = 60
 RERANK_TOP_N = 10
+RERANK_MODEL = "bge-reranker-v2-m3"
 _PIECE_BREAK = re.compile(r"(?<=[。！？!?])|[\r\n]+")
 _HAS_CONTENT = re.compile(r"[0-9A-Za-z㐀-䶿一-鿿]")
 Vector = tuple[float, ...]
@@ -113,6 +114,55 @@ def rerank_by_sentence(question: str, ranked: Ranked, store: VectorStore, top_n:
         for chunk, _ in ranked[:top_n]
     ]
     return _rank(head) + ranked[top_n:]
+
+
+def pair_key(question: str, text: str) -> str:
+    return sha256(f"{normalize_text(question)}\n{normalize_text(text)}".encode("utf-8")).hexdigest()[:16]
+
+
+class ScoreStore:
+    """重排模型给“问题加一块资料”打的相关分，事先录好。"""
+
+    def __init__(self, scores: dict[str, float]):
+        self.scores = scores
+
+    @classmethod
+    def load(cls, path: Path) -> "ScoreStore":
+        record = json.loads(path.read_text(encoding="utf-8"))
+        if record.get("model") != RERANK_MODEL:
+            raise ValueError(f"重排分数文件的模型不对：{path.name}")
+        return cls(record["scores"])
+
+    def get(self, question: str, text: str) -> float:
+        key = pair_key(question, text)
+        if key not in self.scores:
+            raise ValueError(f"录好的重排分数里没有这一对，请先运行 score 重新生成：{normalize_text(question)[:20]}")
+        return self.scores[key]
+
+
+def rerank_by_model(question: str, ranked: Ranked, scores: ScoreStore, top_n: int = RERANK_TOP_N) -> Ranked:
+    """重排：把问题和粗找出来的前 top_n 块逐对交给重排模型读，按它打的分重新排；其余名次不动。"""
+    head = [(chunk, scores.get(question, chunk.text)) for chunk, _ in ranked[:top_n]]
+    return _rank(head) + ranked[top_n:]
+
+
+def score_pairs(pairs: dict[str, list[str]], url: str) -> dict:
+    """向本机的重排模型服务要分数。只在重新录制时用，评测不走这里。"""
+    scores = {}
+    for question in sorted(pairs):
+        documents = sorted({normalize_text(text) for text in pairs[question]})
+        request = Request(
+            f"{url.rstrip('/')}/v1/rerank",
+            data=json.dumps({"model": RERANK_MODEL, "query": question, "documents": documents}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        with urlopen(request, timeout=300) as response:
+            results = json.load(response)["results"]
+        if sorted(row["index"] for row in results) != list(range(len(documents))):
+            raise ValueError("重排服务返回的条数不对")
+        for row in results:
+            scores[pair_key(question, documents[row["index"]])] = round(row["relevance_score"], 6)
+    return {"model": RERANK_MODEL, "scores": scores}
 
 
 def texts_to_embed(chunk_sets: list[list[Chunk]], questions: list[str]) -> list[str]:
