@@ -30,6 +30,7 @@ CONFIGS = {
 EXPANDED_SUFFIX = "/expanded"
 ALL_CONFIGS = CONFIGS | {f"{name}{EXPANDED_SUFFIX}": config for name, config in CONFIGS.items()}
 EMBEDDINGS = DATA / "embeddings" / f"{dense.MODEL}.json"
+RERANK_SCORES = DATA / "rerank" / f"{dense.RERANK_MODEL}.json"
 DENSE_CHUNKING = "fixed-200-50"
 DENSE_METHODS = {
     "bm25": "关键词",
@@ -37,6 +38,7 @@ DENSE_METHODS = {
     "dense": "向量",
     "hybrid": "关键词和向量合并",
     "hybrid+rerank": "合并后逐句细排",
+    "hybrid+cross": "合并后用重排模型",
 }
 _EXPORT_LOCATION = re.compile(
     r"https?://[^\s<>`\"'()、，。！？；]+"
@@ -619,7 +621,7 @@ def parse_expansion_weight(value: str) -> Decimal:
 
 def dense_rankings(
     documents: dict[str, str], records: list[dict[str, str]], chunking: str,
-    store: dense.VectorStore, synonyms: dict[str, list[str]],
+    store: dense.VectorStore, synonyms: dict[str, list[str]], scores: dense.ScoreStore,
 ) -> tuple[dict[str, dict[str, Ranked]], dict[str, set[str]], int]:
     chunks = make_chunks(documents, chunking)
     scoring_chunks = _chunks_for_scoring(documents, chunks)
@@ -639,19 +641,22 @@ def dense_rankings(
         rankings["dense"][qid] = by_vector
         rankings["hybrid"][qid] = merged
         rankings["hybrid+rerank"][qid] = dense.rerank_by_sentence(question, merged, store)
+        rankings["hybrid+cross"][qid] = dense.rerank_by_model(question, merged, scores)
     return rankings, gold, len(chunks)
 
 
 def build_dense_report(
     documents: dict[str, str], questions: list[dict[str, str]], held_out: list[dict[str, str]],
-    store: dense.VectorStore, synonyms: dict[str, list[str]], *, chunking: str = DENSE_CHUNKING,
+    store: dense.VectorStore, synonyms: dict[str, list[str]], scores: dense.ScoreStore, *,
+    chunking: str = DENSE_CHUNKING,
 ) -> dict:
     report = {
-        "chunking": chunking, "model": dense.MODEL, "rrf_k": dense.RRF_K, "rerank_top_n": dense.RERANK_TOP_N,
+        "chunking": chunking, "model": dense.MODEL, "rerank_model": dense.RERANK_MODEL,
+        "rrf_k": dense.RRF_K, "rerank_top_n": dense.RERANK_TOP_N,
         "datasets": {},
     }
     for label, records in (("original", questions), ("held_out", held_out)):
-        rankings, gold, chunk_count = dense_rankings(documents, records, chunking, store, synonyms)
+        rankings, gold, chunk_count = dense_rankings(documents, records, chunking, store, synonyms, scores)
         report["chunk_count"] = chunk_count
         methods = {}
         for name, by_question in rankings.items():
@@ -670,7 +675,8 @@ def build_dense_report(
 
 
 def print_dense_report(report: dict, *, per_question: bool) -> None:
-    print(f"切块设置 {report['chunking']}，共 {report['chunk_count']} 块；向量模型 {report['model']}。")
+    print(f"切块设置 {report['chunking']}，共 {report['chunk_count']} 块；"
+          f"向量模型 {report['model']}，重排模型 {report['rerank_model']}。")
     for label, title in (("original", "原有题"), ("held_out", "留出题")):
         dataset = report["datasets"][label]
         total = dataset["questions"]
@@ -685,7 +691,7 @@ def print_dense_report(report: dict, *, per_question: bool) -> None:
                 ranks = [dataset["methods"][name]["ranks"][qid] for name in names]
                 if len(set(ranks)) > 1:
                     print(f"  {qid}｜" + "、".join("没找到" if rank is None else f"第 {rank} 名" for rank in ranks))
-    print("合并用倒数排名融合，细排只重排前 "
+    print("合并用倒数排名融合，细排和重排模型都只重排前 "
           f"{report['rerank_top_n']} 块；这两个数是事先定的，没有对着留出题调。结论仅适用于这组虚构数据。")
 
 
@@ -695,6 +701,31 @@ def record_embeddings(documents: dict[str, str], questions: list[str], url: str)
     EMBEDDINGS.parent.mkdir(exist_ok=True)
     EMBEDDINGS.write_text(json.dumps(record, ensure_ascii=False, indent=1, sort_keys=True) + "\n", encoding="utf-8")
     return len(record["vectors"])
+
+
+def pairs_to_score(
+    documents: dict[str, str], questions: list[str], store: dense.VectorStore,
+) -> dict[str, list[str]]:
+    """每种切块下，每道题合并后的前几块，就是要交给重排模型读的全部问答对。"""
+    pairs: dict[str, list[str]] = {question: [] for question in questions}
+    for chunking in CHUNKINGS:
+        chunks = _chunks_for_scoring(documents, make_chunks(documents, chunking))
+        keyword = BM25(chunks)
+        vector = dense.DenseIndex(chunks, store)
+        for question in questions:
+            merged = dense.reciprocal_rank_fusion([keyword.rank(question), vector.rank(question)])
+            pairs[question].extend(chunk.text for chunk, _ in merged[:dense.RERANK_TOP_N])
+    return pairs
+
+
+def record_rerank_scores(documents: dict[str, str], questions: list[str], url: str) -> int:
+    pairs = pairs_to_score(documents, questions, dense.VectorStore.load(EMBEDDINGS))
+    record = dense.score_pairs(pairs, url)
+    RERANK_SCORES.parent.mkdir(exist_ok=True)
+    RERANK_SCORES.write_text(
+        json.dumps(record, ensure_ascii=False, indent=1, sort_keys=True) + "\n", encoding="utf-8",
+    )
+    return len(record["scores"])
 
 
 def main() -> None:
@@ -719,10 +750,12 @@ def main() -> None:
     dense_command.add_argument("--out", type=Path, help="把结果另存为 JSON")
     embedding = commands.add_parser("embed", help="重新录制向量，需要本机有向量模型服务")
     embedding.add_argument("--url", required=True, help="例如 http://127.0.0.1:18500")
+    scoring = commands.add_parser("score", help="重新录制重排分数，需要本机有重排模型服务")
+    scoring.add_argument("--url", required=True, help="例如 http://127.0.0.1:18501")
     args = parser.parse_args()
 
     try:
-        if args.command in ("dense", "embed"):
+        if args.command in ("dense", "embed", "score"):
             documents, questions = load_data()
             held_out = load_held_out_questions(documents, questions, DATA / "held_out.jsonl")
             if args.command == "embed":
@@ -731,9 +764,15 @@ def main() -> None:
                 )
                 print(f"已录下 {count} 条向量：{EMBEDDINGS.relative_to(DATA.parent)}")
                 return
+            if args.command == "score":
+                count = record_rerank_scores(
+                    documents, [item["question"] for item in questions + held_out], args.url,
+                )
+                print(f"已录下 {count} 对重排分数：{RERANK_SCORES.relative_to(DATA.parent)}")
+                return
             report = build_dense_report(
                 documents, questions, held_out, dense.VectorStore.load(EMBEDDINGS), load_synonyms(),
-                chunking=args.chunking,
+                dense.ScoreStore.load(RERANK_SCORES), chunking=args.chunking,
             )
             if args.out is not None:
                 write_report(args.out, report_payload(report))

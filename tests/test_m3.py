@@ -9,8 +9,8 @@ import unittest
 
 from kbeval import dense
 from kbeval.__main__ import (
-    CHUNKINGS, DATA, DENSE_METHODS, EMBEDDINGS, _chunks_for_scoring, build_dense_report,
-    load_data, load_held_out_questions, load_synonyms, make_chunks,
+    CHUNKINGS, DATA, DENSE_METHODS, EMBEDDINGS, RERANK_SCORES, _chunks_for_scoring, build_dense_report,
+    load_data, load_held_out_questions, load_synonyms, make_chunks, pairs_to_score,
 )
 from kbeval.chunk import Chunk
 
@@ -102,13 +102,38 @@ class RerankTests(unittest.TestCase):
         self.assertAlmostEqual(reranked[0][1], 1.0, places=3)
 
 
+class RerankModelTests(unittest.TestCase):
+    def test_pair_key_depends_on_question_and_passage(self):
+        self.assertEqual(dense.pair_key("纸箱要留吗", "请保留  外箱。"), dense.pair_key("纸箱要留吗", "请保留 外箱。"))
+        self.assertNotEqual(dense.pair_key("纸箱要留吗", "请保留外箱。"), dense.pair_key("泡沫要留吗", "请保留外箱。"))
+        self.assertNotEqual(dense.pair_key("纸箱要留吗", "请保留外箱。"), dense.pair_key("纸箱要留吗", "运费另计。"))
+
+    def test_reorders_only_the_head_by_recorded_pair_scores(self):
+        first, second, tail = chunk("first.md", "运费另计。"), chunk("second.md", "请保留外箱。"), chunk("tail.md", "外箱说明。")
+        scores = dense.ScoreStore({
+            dense.pair_key("纸箱要留吗", first.text): -3.5,
+            dense.pair_key("纸箱要留吗", second.text): 4.25,
+        })
+        ranked = [(first, 3), (second, 2), (tail, 1)]
+        reranked = dense.rerank_by_model("纸箱要留吗", ranked, scores, top_n=2)
+        self.assertEqual([(item.document, score) for item, score in reranked[:2]], [("second.md", 4.25), ("first.md", -3.5)])
+        self.assertEqual(reranked[2], ranked[2])
+
+    def test_missing_pair_is_reported_instead_of_guessed(self):
+        with self.assertRaisesRegex(ValueError, "录好的重排分数里没有这一对"):
+            dense.ScoreStore({}).get("纸箱要留吗", "请保留外箱。")
+
+
 class RecordedRunTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.documents, cls.questions = load_data()
         cls.held_out = load_held_out_questions(cls.documents, cls.questions, DATA / "held_out.jsonl")
         cls.store = dense.VectorStore.load(EMBEDDINGS)
-        cls.report = build_dense_report(cls.documents, cls.questions, cls.held_out, cls.store, load_synonyms())
+        cls.scores = dense.ScoreStore.load(RERANK_SCORES)
+        cls.report = build_dense_report(
+            cls.documents, cls.questions, cls.held_out, cls.store, load_synonyms(), cls.scores,
+        )
 
     def test_recording_covers_every_chunk_sentence_and_question(self):
         chunk_sets = [_chunks_for_scoring(self.documents, make_chunks(self.documents, name)) for name in CHUNKINGS]
@@ -117,6 +142,12 @@ class RecordedRunTests(unittest.TestCase):
         self.assertEqual({dense.text_key(text) for text in needed}, set(self.store.encoded))
         self.assertEqual(self.store.dimensions, 512)
 
+    def test_recorded_scores_cover_exactly_the_pairs_sent_to_the_rerank_model(self):
+        questions = [item["question"] for item in self.questions + self.held_out]
+        pairs = pairs_to_score(self.documents, questions, self.store)
+        needed = {dense.pair_key(question, text) for question, texts in pairs.items() for text in texts}
+        self.assertEqual(needed, set(self.scores.scores))
+
     def test_recorded_results(self):
         def column(dataset: str, field: str) -> dict[str, int]:
             methods = self.report["datasets"][dataset]["methods"]
@@ -124,21 +155,29 @@ class RecordedRunTests(unittest.TestCase):
 
         self.assertEqual(
             column("original", "top1"),
-            {"bm25": 39, "bm25+expand": 40, "dense": 35, "hybrid": 39, "hybrid+rerank": 37},
+            {"bm25": 39, "bm25+expand": 40, "dense": 35, "hybrid": 39, "hybrid+rerank": 37,
+             "hybrid+cross": 37},
         )
         self.assertEqual(
             column("held_out", "top1"),
-            {"bm25": 3, "bm25+expand": 3, "dense": 7, "hybrid": 5, "hybrid+rerank": 7},
+            {"bm25": 3, "bm25+expand": 3, "dense": 7, "hybrid": 5, "hybrid+rerank": 7,
+             "hybrid+cross": 8},
         )
-        self.assertEqual(set(column("held_out", "recall_at_3").values()), {8})
+        self.assertEqual(
+            column("held_out", "recall_at_3"),
+            {"bm25": 8, "bm25+expand": 8, "dense": 8, "hybrid": 8, "hybrid+rerank": 8,
+             "hybrid+cross": 8},
+        )
         self.assertEqual(
             column("original", "recall_at_3"),
-            {"bm25": 39, "bm25+expand": 40, "dense": 39, "hybrid": 39, "hybrid+rerank": 39},
+            {"bm25": 39, "bm25+expand": 40, "dense": 39, "hybrid": 39, "hybrid+rerank": 39,
+             "hybrid+cross": 39},
         )
 
     def test_held_out_question_fixed_by_vectors(self):
         ranks = {name: row["ranks"]["H02"] for name, row in self.report["datasets"]["held_out"]["methods"].items()}
-        self.assertEqual(ranks, {"bm25": 3, "bm25+expand": 3, "dense": 1, "hybrid": 1, "hybrid+rerank": 1})
+        self.assertEqual(ranks, {"bm25": 3, "bm25+expand": 3, "dense": 1, "hybrid": 1, "hybrid+rerank": 1,
+                                 "hybrid+cross": 1})
 
     def test_command_runs_from_the_recording(self):
         output = subprocess.run(
@@ -147,7 +186,8 @@ class RecordedRunTests(unittest.TestCase):
         ).stdout
         self.assertIn("留出题（8 题）", output)
         self.assertIn("合并后逐句细排（hybrid+rerank）｜排第 1 的 7/8｜进前 3 的 8/8", output)
-        self.assertIn("H02｜第 3 名、第 3 名、第 1 名、第 1 名、第 1 名", output)
+        self.assertIn("合并后用重排模型（hybrid+cross）｜排第 1 的 8/8｜进前 3 的 8/8", output)
+        self.assertIn("H02｜第 3 名、第 3 名、第 1 名、第 1 名、第 1 名、第 1 名", output)
 
 
 if __name__ == "__main__":

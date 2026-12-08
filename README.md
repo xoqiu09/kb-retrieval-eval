@@ -8,7 +8,7 @@
 
 ## 怎么验证的
 
-运行 `python3 -m unittest`，81 项全部通过。测试用手算核对命中率和排名指标，也验证分段重叠能找回被切断的答案。
+运行 `python3 -m unittest`，85 项全部通过。测试用手算核对命中率和排名指标，也验证分段重叠能找回被切断的答案。
 
 在隔离副本里故意取消分段重叠、改错排名公式、让 BM25 忽略段落长度，对应测试都按预期失败。
 
@@ -28,7 +28,7 @@ python3 -m kbeval explain Q07 --config fixed-200-50/bm25/3
 
 无重叠时，排第 1 的片段保留了城区条件和截止时间，开头少了[标准原句](data/kb/delivery.md#L11)里的“加”字。因为没有片段包含完整原句，评测将它计为漏检。保留 50 字重叠后，含完整原句的片段排第 1。
 
-数据全是虚构的，没有真实用户参与。关键词评测不用模型；后加的向量检索用一个开源的小型中文向量模型（bge-small-zh-v1.5），算好的向量已录在仓库里，运行时不需要模型，也不联网。我负责设定需求和验收标准，指导 AI 编程工具实现。
+数据全是虚构的，没有真实用户参与。关键词评测不用模型；后加的向量检索和重排各用一个开源模型（bge-small-zh-v1.5 和 bge-reranker-v2-m3），算好的向量和重排分数已录在仓库里，运行时不需要模型，也不联网。我负责设定需求和验收标准，指导 AI 编程工具实现。
 
 ## English overview
 
@@ -36,9 +36,9 @@ After a search change, can support agents still find the right returns or warran
 
 The setting selected on the 40 original questions added synonyms to searches. It ranked the correct passage first for all 40. On 8 questions set aside for a separate check, the same setting ranked it first for 3 and in the top three for all 8.
 
-All 81 automated tests passed, including checks against scores calculated by hand. Deliberately removing the overlap between passages made the corresponding test fail.
+All 85 automated tests passed, including checks against scores calculated by hand. Deliberately removing the overlap between passages made the corresponding test fail.
 
-The policies and questions are fictional. The evaluation covered search only and involved no real users. The keyword evaluation uses no model. The vector search added later uses a small open-source Chinese embedding model (bge-small-zh-v1.5); its vectors are recorded in the repository, so every command runs offline without the model. I set the requirements, defined the acceptance criteria and directed AI coding tools during development.
+The policies and questions are fictional. The evaluation covered search only and involved no real users. The keyword evaluation uses no model. The vector search and reranking added later use two open-source models (bge-small-zh-v1.5 and bge-reranker-v2-m3); their vectors and scores are recorded in the repository, so every command runs offline without the models. I set the requirements, defined the acceptance criteria and directed AI coding tools during development.
 
 ## 怎么运行
 
@@ -88,11 +88,12 @@ python3 -m unittest -v
 
 ## 换了说法还能不能找到
 
-关键词检索只认字面。用户换一种说法，比如把“外箱及缓冲材料”说成“纸箱和里面垫的泡沫”，正确段落就容易排到后面。这一步加了三样东西，用同一套 48 道题量前后变化：
+关键词检索只认字面。用户换一种说法，比如把“外箱及缓冲材料”说成“纸箱和里面垫的泡沫”，正确段落就容易排到后面。这一步加了四样东西，用同一套 48 道题量前后变化：
 
 - 向量检索：用一个小型中文向量模型把每块资料和每个问题各变成 512 个数，意思相近的离得近，按远近排名。
 - 混合检索：把关键词名单和向量名单合成一份。用倒数排名融合，每份名单里第 r 名得 1/(60+r) 分，两边得分相加。
-- 细排：只看合并后的前 10 块，把每块拆成句子，按块里最像问题的那一句重新排。
+- 逐句细排：只看合并后的前 10 块，把每块拆成句子，按块里最像问题的那一句重新排。不用额外的模型。
+- 重排模型：同样只看前 10 块，把问题和每一块成对交给专门的重排模型读，按它打的相关分重新排。
 
 ```sh
 python3 -m kbeval dense --per-question
@@ -107,22 +108,24 @@ python3 -m kbeval dense --per-question
 | 向量 | 35 | 7 |
 | 关键词和向量合并 | 39 | 5 |
 | 合并后逐句细排 | 37 | 7 |
+| 合并后用重排模型 | 37 | 8 |
 
 怎么读这张表：
 
 - 向量检索把留出题从 3 道提到 7 道，但原有题从 39 道掉到 35 道。原有题的问法贴近原文用词，关键词本来就占优。
 - 合并之后原有题回到 39 道，留出题是 5 道。两边各取了一部分好处，没有一边全拿。
-- 再加细排，留出题到 7 道，原有题掉到 37 道（Q03、Q05 从第 1 名掉到第 2 名）。细排用的仍是同一个向量模型，只是比到句子，所以它继承了向量在字面题上的弱点。
-- 8 道留出题在五种方法下都进了前 3。差别只在第 1 名。
+- 再加逐句细排，留出题到 7 道，原有题掉到 37 道（Q03、Q05 从第 1 名掉到第 2 名）。细排用的仍是同一个向量模型，只是比到句子，所以它继承了向量在字面题上的弱点。
+- 换成专门的重排模型，留出题 8 道全部排第 1，是六种方法里唯一做到的。原有题同样是 37 道，掉的是 Q05 和 Q25，各从第 1 名到第 2 名。
+- 8 道留出题在六种方法下都进了前 3。差别只在第 1 名。
 - 没有一种方法在两组题上都最好。要选哪一种，取决于真实用户的问法更像哪一组，这需要真实问题来判断，这组虚构数据回答不了。
 
-换成按标题切块（`--chunking heading`，24 块）时，合并后留出题 8 道全部排第 1，原有题 39 道。切块方式对结果的影响和检索方法一样大。
+换成按标题切块（`--chunking heading`，24 块）时，合并后留出题 8 道全部排第 1，原有题 39 道；再用重排模型，40 道原有题和 8 道留出题全部排第 1。切块方式对结果的影响和检索方法一样大。这是两组题都看过之后才发现的，不能当作事先选定的设置来报。
 
 几点限制：
 
 - 合并用的 60 和细排看的前 10 块是事先定的，没有对着留出题调。留出题只有 8 道，一道题就是 12.5 个百分点，数字只能说明方向。
-- 细排没有用专门的重排模型（把问题和段落放在一起读的那种）。那需要另一个更大的模型，这里没有做。
-- 向量存成半精度小数，录在 `data/embeddings/`。知识库或题目改了以后，要在本机起一个向量模型服务再运行 `python3 -m kbeval embed --url http://127.0.0.1:18500` 重新录制；缺了哪段文字的向量，`dense` 会报错而不是猜。
+- 重排模型是 bge-reranker-v2-m3。三种切块、48 道题、每题前 10 块，一共 1250 对问答，在一台 Mac Studio 上录完用了 16 秒；向量检索的向量可以提前算好，重排的每一对只能等问题来了再算。逐句细排保留下来作对照。
+- 向量存成半精度小数，录在 `data/embeddings/`。知识库或题目改了以后，要在本机起一个向量模型服务再运行 `python3 -m kbeval embed --url http://127.0.0.1:18500` 重新录制；重排分数录在 `data/rerank/`，用 `python3 -m kbeval score --url http://127.0.0.1:18501` 重新录制。缺了哪段文字的向量或哪一对的分数，`dense` 会报错而不是猜。
 
 ## 结果怎么看
 
@@ -152,6 +155,7 @@ python3 -m kbeval dense --per-question
 - `test_reorders_only_the_head_by_best_sentence` 检查细排只动前几块，按块里最像问题的一句排，后面的名次原样保留。
 - `test_recording_covers_every_chunk_sentence_and_question` 检查录好的向量正好覆盖三种切块的每一块、每一句和 48 道题，不多不少。
 - `test_recorded_results` 把上表的数字逐格钉住，向量文件或算法一变就会失败。
+- `test_recorded_scores_cover_exactly_the_pairs_sent_to_the_rerank_model` 检查录好的重排分数正好是每题合并后前 10 块的那些问答对，不多不少。
 
 ## 本里程碑的范围
 
