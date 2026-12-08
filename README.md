@@ -8,7 +8,7 @@
 
 ## 怎么验证的
 
-运行 `python3 -m unittest`，68 项全部通过。测试用手算核对命中率和排名指标，也验证分段重叠能找回被切断的答案。
+运行 `python3 -m unittest`，81 项全部通过。测试用手算核对命中率和排名指标，也验证分段重叠能找回被切断的答案。
 
 在隔离副本里故意取消分段重叠、改错排名公式、让 BM25 忽略段落长度，对应测试都按预期失败。
 
@@ -28,7 +28,7 @@ python3 -m kbeval explain Q07 --config fixed-200-50/bm25/3
 
 无重叠时，排第 1 的片段保留了城区条件和截止时间，开头少了[标准原句](data/kb/delivery.md#L11)里的“加”字。因为没有片段包含完整原句，评测将它计为漏检。保留 50 字重叠后，含完整原句的片段排第 1。
 
-数据全是虚构的，未接入真实模型，也没有真实用户参与。我负责设定需求和验收标准，指导 AI 编程工具实现。
+数据全是虚构的，没有真实用户参与。关键词评测不用模型；后加的向量检索用一个开源的小型中文向量模型（bge-small-zh-v1.5），算好的向量已录在仓库里，运行时不需要模型，也不联网。我负责设定需求和验收标准，指导 AI 编程工具实现。
 
 ## English overview
 
@@ -36,9 +36,9 @@ After a search change, can support agents still find the right returns or warran
 
 The setting selected on the 40 original questions added synonyms to searches. It ranked the correct passage first for all 40. On 8 questions set aside for a separate check, the same setting ranked it first for 3 and in the top three for all 8.
 
-All 68 automated tests passed, including checks against scores calculated by hand. Deliberately removing the overlap between passages made the corresponding test fail.
+All 81 automated tests passed, including checks against scores calculated by hand. Deliberately removing the overlap between passages made the corresponding test fail.
 
-The policies and questions are fictional. The evaluation covered search only, used no language model and involved no real users. I set the requirements, defined the acceptance criteria and directed AI coding tools during development.
+The policies and questions are fictional. The evaluation covered search only and involved no real users. The keyword evaluation uses no model. The vector search added later uses a small open-source Chinese embedding model (bge-small-zh-v1.5); its vectors are recorded in the repository, so every command runs offline without the model. I set the requirements, defined the acceptance criteria and directed AI coding tools during development.
 
 ## 怎么运行
 
@@ -86,6 +86,44 @@ python3 -m kbeval export --out /tmp/kbeval-w19p1-demo.json
 python3 -m unittest -v
 ```
 
+## 换了说法还能不能找到
+
+关键词检索只认字面。用户换一种说法，比如把“外箱及缓冲材料”说成“纸箱和里面垫的泡沫”，正确段落就容易排到后面。这一步加了三样东西，用同一套 48 道题量前后变化：
+
+- 向量检索：用一个小型中文向量模型把每块资料和每个问题各变成 512 个数，意思相近的离得近，按远近排名。
+- 混合检索：把关键词名单和向量名单合成一份。用倒数排名融合，每份名单里第 r 名得 1/(60+r) 分，两边得分相加。
+- 细排：只看合并后的前 10 块，把每块拆成句子，按块里最像问题的那一句重新排。
+
+```sh
+python3 -m kbeval dense --per-question
+```
+
+用推荐的切块设置（每段 200 字、重叠 50 字，共 17 块），正确段落排第 1 的题数如下：
+
+| 方法 | 原有 40 题 | 换了说法的 8 道留出题 |
+| --- | --- | --- |
+| 关键词 | 39 | 3 |
+| 关键词加同义词表 | 40 | 3 |
+| 向量 | 35 | 7 |
+| 关键词和向量合并 | 39 | 5 |
+| 合并后逐句细排 | 37 | 7 |
+
+怎么读这张表：
+
+- 向量检索把留出题从 3 道提到 7 道，但原有题从 39 道掉到 35 道。原有题的问法贴近原文用词，关键词本来就占优。
+- 合并之后原有题回到 39 道，留出题是 5 道。两边各取了一部分好处，没有一边全拿。
+- 再加细排，留出题到 7 道，原有题掉到 37 道（Q03、Q05 从第 1 名掉到第 2 名）。细排用的仍是同一个向量模型，只是比到句子，所以它继承了向量在字面题上的弱点。
+- 8 道留出题在五种方法下都进了前 3。差别只在第 1 名。
+- 没有一种方法在两组题上都最好。要选哪一种，取决于真实用户的问法更像哪一组，这需要真实问题来判断，这组虚构数据回答不了。
+
+换成按标题切块（`--chunking heading`，24 块）时，合并后留出题 8 道全部排第 1，原有题 39 道。切块方式对结果的影响和检索方法一样大。
+
+几点限制：
+
+- 合并用的 60 和细排看的前 10 块是事先定的，没有对着留出题调。留出题只有 8 道，一道题就是 12.5 个百分点，数字只能说明方向。
+- 细排没有用专门的重排模型（把问题和段落放在一起读的那种）。那需要另一个更大的模型，这里没有做。
+- 向量存成半精度小数，录在 `data/embeddings/`。知识库或题目改了以后，要在本机起一个向量模型服务再运行 `python3 -m kbeval embed --url http://127.0.0.1:18500` 重新录制；缺了哪段文字的向量，`dense` 会报错而不是猜。
+
 ## 结果怎么看
 
 - 标题切块以可见的 Markdown `#` 系列标题为边界。只有栏目名且紧接子标题的片段跳过，标题中的完整句子和子段的完整标题路径都会保留。定长切块按 200 个 Unicode 字符滑动，标题路径取块起点处的路径。位置从原文第 0 个字符开始，含起点、不含终点。
@@ -110,7 +148,11 @@ python3 -m unittest -v
 - `test_explain_prints_each_diagnosis_with_evidence` 检查三类归因及终端给出的词或排在前面的块。
 - `test_export_is_stable_and_uses_only_public_corpus_sources` 检查重复导出、块原文来源，以及 JSON 文本里的绝对路径和常见隐私信息。
 - `test_export_privacy_check_rejects_paths_and_phones_in_prose` 确认隐私检查能识别句中绝对路径和紧贴汉字的合成手机号。
+- `test_reciprocal_rank_fusion_by_hand` 用三块资料、两份名单的手算分数检查合并的得分和顺序。
+- `test_reorders_only_the_head_by_best_sentence` 检查细排只动前几块，按块里最像问题的一句排，后面的名次原样保留。
+- `test_recording_covers_every_chunk_sentence_and_question` 检查录好的向量正好覆盖三种切块的每一块、每一句和 48 道题，不多不少。
+- `test_recorded_results` 把上表的数字逐格钉住，向量文件或算法一变就会失败。
 
 ## 本里程碑的范围
 
-只评测检索。未接入真实模型和向量库，未做网页或答案生成。
+只评测检索。没有接入生成答案的大模型，没有用向量数据库（13 到 24 块资料直接逐块比较），未做网页或答案生成。向量检索、合并和细排见上面“换了说法还能不能找到”一节。

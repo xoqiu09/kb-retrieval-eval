@@ -14,6 +14,7 @@ from .chunk import SENTENCE, Chunk, by_heading, fixed_width, gold_chunks
 from .diagnose import explain_miss
 from .metrics import reciprocal_rank, summarize
 from .retrieve import BM25, DEFAULT_EXPANSION_WEIGHT, BigramOverlap, ExpansionWeight, Ranked, expand_query
+from . import dense
 
 
 DATA = Path(__file__).resolve().parents[1] / "data"
@@ -28,6 +29,15 @@ CONFIGS = {
 }
 EXPANDED_SUFFIX = "/expanded"
 ALL_CONFIGS = CONFIGS | {f"{name}{EXPANDED_SUFFIX}": config for name, config in CONFIGS.items()}
+EMBEDDINGS = DATA / "embeddings" / f"{dense.MODEL}.json"
+DENSE_CHUNKING = "fixed-200-50"
+DENSE_METHODS = {
+    "bm25": "关键词",
+    "bm25+expand": "关键词加同义词表",
+    "dense": "向量",
+    "hybrid": "关键词和向量合并",
+    "hybrid+rerank": "合并后逐句细排",
+}
 _EXPORT_LOCATION = re.compile(
     r"https?://[^\s<>`\"'()、，。！？；]+"
     r"|(?P<local_path>"
@@ -607,6 +617,86 @@ def parse_expansion_weight(value: str) -> Decimal:
     return weight
 
 
+def dense_rankings(
+    documents: dict[str, str], records: list[dict[str, str]], chunking: str,
+    store: dense.VectorStore, synonyms: dict[str, list[str]],
+) -> tuple[dict[str, dict[str, Ranked]], dict[str, set[str]], int]:
+    chunks = make_chunks(documents, chunking)
+    scoring_chunks = _chunks_for_scoring(documents, chunks)
+    sentences = _sentence_spans(documents)
+    keyword = BM25(scoring_chunks)
+    vector = dense.DenseIndex(scoring_chunks, store)
+    rankings = {name: {} for name in DENSE_METHODS}
+    gold = {}
+    for item in records:
+        qid, question = item["id"], item["question"]
+        gold[qid] = gold_chunks(chunks, sentences.get(item["gold"], {}))
+        by_keyword = keyword.rank(question)
+        by_vector = vector.rank(question)
+        merged = dense.reciprocal_rank_fusion([by_keyword, by_vector])
+        rankings["bm25"][qid] = by_keyword
+        rankings["bm25+expand"][qid] = keyword.rank(question, expansion=expand_query(question, synonyms))
+        rankings["dense"][qid] = by_vector
+        rankings["hybrid"][qid] = merged
+        rankings["hybrid+rerank"][qid] = dense.rerank_by_sentence(question, merged, store)
+    return rankings, gold, len(chunks)
+
+
+def build_dense_report(
+    documents: dict[str, str], questions: list[dict[str, str]], held_out: list[dict[str, str]],
+    store: dense.VectorStore, synonyms: dict[str, list[str]], *, chunking: str = DENSE_CHUNKING,
+) -> dict:
+    report = {
+        "chunking": chunking, "model": dense.MODEL, "rrf_k": dense.RRF_K, "rerank_top_n": dense.RERANK_TOP_N,
+        "datasets": {},
+    }
+    for label, records in (("original", questions), ("held_out", held_out)):
+        rankings, gold, chunk_count = dense_rankings(documents, records, chunking, store, synonyms)
+        report["chunk_count"] = chunk_count
+        methods = {}
+        for name, by_question in rankings.items():
+            ranks = {
+                qid: next((index for index, (chunk, _) in enumerate(ranked, 1) if chunk.id in gold[qid]), None)
+                for qid, ranked in by_question.items()
+            }
+            methods[name] = {
+                "top1": sum(rank == 1 for rank in ranks.values()),
+                "recall_at_3": sum(rank is not None and rank <= 3 for rank in ranks.values()),
+                "mrr": summarize(ranks, 3)["mrr"],
+                "ranks": ranks,
+            }
+        report["datasets"][label] = {"questions": len(records), "methods": methods}
+    return report
+
+
+def print_dense_report(report: dict, *, per_question: bool) -> None:
+    print(f"切块设置 {report['chunking']}，共 {report['chunk_count']} 块；向量模型 {report['model']}。")
+    for label, title in (("original", "原有题"), ("held_out", "留出题")):
+        dataset = report["datasets"][label]
+        total = dataset["questions"]
+        print(f"{title}（{total} 题）")
+        for name, row in dataset["methods"].items():
+            print(f"  {DENSE_METHODS[name]}（{name}）｜排第 1 的 {row['top1']}/{total}"
+                  f"｜进前 3 的 {row['recall_at_3']}/{total}｜MRR {row['mrr']:.4f}")
+        if per_question:
+            names = list(dataset["methods"])
+            print("  逐题名次，顺序：" + "、".join(names))
+            for qid in dataset["methods"][names[0]]["ranks"]:
+                ranks = [dataset["methods"][name]["ranks"][qid] for name in names]
+                if len(set(ranks)) > 1:
+                    print(f"  {qid}｜" + "、".join("没找到" if rank is None else f"第 {rank} 名" for rank in ranks))
+    print("合并用倒数排名融合，细排只重排前 "
+          f"{report['rerank_top_n']} 块；这两个数是事先定的，没有对着留出题调。结论仅适用于这组虚构数据。")
+
+
+def record_embeddings(documents: dict[str, str], questions: list[str], url: str) -> int:
+    chunk_sets = [_chunks_for_scoring(documents, make_chunks(documents, chunking)) for chunking in CHUNKINGS]
+    record = dense.embed(dense.texts_to_embed(chunk_sets, questions), url)
+    EMBEDDINGS.parent.mkdir(exist_ok=True)
+    EMBEDDINGS.write_text(json.dumps(record, ensure_ascii=False, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+    return len(record["vectors"])
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="python3 -m kbeval", description="知识库检索评测")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -623,9 +713,32 @@ def main() -> None:
     explanation.add_argument("--config", choices=tuple(ALL_CONFIGS), required=True)
     explanation.add_argument("--expansion-weight", type=parse_expansion_weight,
                              help="扩展配置使用报告中的 expansion_weight，默认 0.5")
+    dense_command = commands.add_parser("dense", help="比较关键词、向量、合并和细排")
+    dense_command.add_argument("--chunking", choices=tuple(CHUNKINGS), default=DENSE_CHUNKING)
+    dense_command.add_argument("--per-question", action="store_true", help="列出各方法名次不同的题")
+    dense_command.add_argument("--out", type=Path, help="把结果另存为 JSON")
+    embedding = commands.add_parser("embed", help="重新录制向量，需要本机有向量模型服务")
+    embedding.add_argument("--url", required=True, help="例如 http://127.0.0.1:18500")
     args = parser.parse_args()
 
     try:
+        if args.command in ("dense", "embed"):
+            documents, questions = load_data()
+            held_out = load_held_out_questions(documents, questions, DATA / "held_out.jsonl")
+            if args.command == "embed":
+                count = record_embeddings(
+                    documents, [item["question"] for item in questions + held_out], args.url,
+                )
+                print(f"已录下 {count} 条向量：{EMBEDDINGS.relative_to(DATA.parent)}")
+                return
+            report = build_dense_report(
+                documents, questions, held_out, dense.VectorStore.load(EMBEDDINGS), load_synonyms(),
+                chunking=args.chunking,
+            )
+            if args.out is not None:
+                write_report(args.out, report_payload(report))
+            print_dense_report(report, per_question=args.per_question)
+            return
         if args.command == "compare":
             first = read_report(args.a)
             if args.b is None:
